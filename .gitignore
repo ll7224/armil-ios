@@ -1,0 +1,32 @@
+# Xcode & XcodeGen (project is generated from project.yml)
+*.xcodeproj/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+*.xccheckout
+*.moved-aside
+DerivedData/
+build/
+
+# Swift Package Manager
+.swiftpm/
+.build/
+Packages/
+
+# Local Signing & Secrets (NEVER commit Apple ID / Team ID / tokens)
+LocalSigning.xcconfig
+*.mobileprovision
+*.p12
+*.cer
+.env
+.env.*
+
+# Archives & Exports
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# macOS
+.DS_Store
+._*
