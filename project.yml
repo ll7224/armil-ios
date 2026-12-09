@@ -1,0 +1,76 @@
+name: Armil
+options:
+  bundleIdPrefix: dev.armil
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: false
+    DEVELOPMENT_LANGUAGE: en
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: false
+
+configFiles:
+  Debug: LocalSigning.xcconfig
+  Release: LocalSigning.xcconfig
+
+targets:
+  Armil:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    configFiles:
+      Debug: LocalSigning.xcconfig
+      Release: LocalSigning.xcconfig
+    sources:
+      - path: Armil
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        INFOPLIST_FILE: Armil/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        UILaunchStoryboardName: LaunchScreen
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSCameraUsageDescription: "Armil uses the camera to scan the one-time pairing QR code shown on your Mac."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Armil uses the microphone for voice-to-text message dictation in chat."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Armil uses on-device speech recognition to transcribe your voice into chat messages."
+    preBuildScripts:
+      - name: Stamp Build Timestamp
+        script: |
+          mkdir -p "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/ArmilBuildTimestamp.txt"
+        basedOnDependencyAnalysis: false
+    scheme:
+      testTargets:
+        - ArmilTests
+      gatherCoverageData: true
+
+  ArmilTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ArmilTests
+    dependencies:
+      - target: Armil
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Armil.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Armil"
+        BUNDLE_LOADER: "$(TEST_HOST)"
