@@ -1,0 +1,9 @@
+// LocalSigning.xcconfig.example
+// Copy this file to LocalSigning.xcconfig (gitignored) and fill in your personal Apple ID Team ID
+// and a unique bundle identifier suffix to build onto your own iPhone for $0.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+ARMIL_BUNDLE_ID_SUFFIX = local
+PRODUCT_BUNDLE_IDENTIFIER = dev.armil.app.$(ARMIL_BUNDLE_ID_SUFFIX)
+CODE_SIGN_STYLE = Automatic
+ARMIL_SIGNING_TIER = free
