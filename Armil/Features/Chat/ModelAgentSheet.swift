@@ -21,6 +21,11 @@ public struct ModelAgentSheet: View {
 
     public let workItemId: String
     @State private var handoffNote: String = ""
+    @State private var agentSearchQuery: String = ""
+    @State private var selectedTargetAgentId: String? = nil
+    @State private var preflightResult: HandoffPreflightResponse? = nil
+    @State private var isLoadingPreflight: Bool = false
+    @State private var preflightTask: Task<Void, Never>? = nil
     @State private var isSubmittingHandoff: Bool = false
     @State private var activeDelegationPrompt: ActiveDelegationConfirmContext?
 
@@ -55,8 +60,8 @@ public struct ModelAgentSheet: View {
                             VStack(alignment: .leading, spacing: ArmilSpacing.lg) {
                                 // Section 1: Compact Model Selector + Quick Switch Strip -> Drill-Down Picker
                                 ModelCompactSelectorSection(
-                                    sectionTitle: "\(appState.t("模型", "Model")) · \(currentAgent?.name ?? session.agentId)",
-                                    agentName: currentAgent?.name ?? session.agentId,
+                                    sectionTitle: "\(appState.t("模型", "Model")) · \(currentAgent?.preferredDisplayName ?? session.agentId)",
+                                    agentName: currentAgent?.preferredDisplayName ?? session.agentId,
                                     agentId: session.agentId,
                                     models: currentAgent?.models ?? [],
                                     selectedModelId: session.model,
@@ -72,8 +77,13 @@ public struct ModelAgentSheet: View {
                                     }
                                 )
 
-                                // Section 2: Effort (per-model supported efforts)
-                                if let supportedEfforts = currentModel?.supportedEfforts, !supportedEfforts.isEmpty {
+                                // Section 2: Effort (capability-driven per session / model)
+                                let supportedEfforts = SessionCapabilityPolicy.supportedEfforts(
+                                    session: session,
+                                    agent: currentAgent,
+                                    model: currentModel
+                                )
+                                if !supportedEfforts.isEmpty {
                                     VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
                                         Text(appState.t("推理强度", "Effort"))
                                             .font(ArmilTypography.bodyMedium)
@@ -103,6 +113,61 @@ public struct ModelAgentSheet: View {
                                                 .buttonStyle(.plain)
                                                 .disabled(isReadOnly)
                                             }
+                                        }
+                                    }
+                                }
+
+                                // Section 2.5: Service Tier (when supported by engine / model)
+                                let supportedTiers = SessionCapabilityPolicy.supportedServiceTiers(
+                                    session: session,
+                                    agent: currentAgent,
+                                    model: currentModel
+                                )
+                                if !supportedTiers.isEmpty {
+                                    let activeTierId = session.serviceTier?.value ?? session.serviceTier?.requested
+                                    let tierDisabled = isReadOnly || (session.serviceTier?.switchable == false)
+                                    VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                                        HStack {
+                                            Text(appState.t("速度档位", "Service Tier"))
+                                                .font(ArmilTypography.bodyMedium)
+                                                .foregroundStyle(ArmilColors.textSecondary)
+                                            Spacer()
+                                            if let state = session.serviceTier?.state, state == "cooldown" {
+                                                ArmilTag(appState.t("冷却中", "Cooldown"), tone: .neutral)
+                                            }
+                                        }
+
+                                        HStack(spacing: ArmilSpacing.xs) {
+                                            ForEach(supportedTiers) { tier in
+                                                let isSelected = activeTierId == tier.id
+                                                Button {
+                                                    guard !isSelected else { return }
+                                                    Task { await appState.switchServiceTier(session: session, serviceTier: tier.id) }
+                                                } label: {
+                                                    Text(tier.name)
+                                                        .font(ArmilTypography.bodyMedium)
+                                                        .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
+                                                        .lineLimit(1)
+                                                        .frame(maxWidth: .infinity)
+                                                        .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                                        .background(
+                                                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                                .fill(isSelected ? ArmilColors.accent : ArmilColors.surface)
+                                                        )
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                                .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+                                                        )
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(tierDisabled)
+                                            }
+                                        }
+
+                                        if let reason = session.serviceTier?.disabledReason, !reason.isEmpty {
+                                            Text(reason)
+                                                .font(ArmilTypography.body)
+                                                .foregroundStyle(ArmilColors.textSecondary)
                                         }
                                     }
                                 }
@@ -369,61 +434,262 @@ public struct ModelAgentSheet: View {
                                     .fill(ArmilColors.surface)
                             )
                     } else {
-                        VStack(spacing: ArmilSpacing.xs) {
-                            ForEach(agents, id: \.id) { agent in
-                                let isCurrent = agent.id == session.agentId
+                        if AgentPickerPolicy.shouldShowSearchBar(agentCount: agents.count) {
+                            HStack(spacing: ArmilSpacing.xs) {
+                                Reicon("magnifyingglass", color: ArmilColors.textSecondary)
+                                TextField(
+                                    appState.t("搜索目标引擎（名称 / 标识）…", "Search target agent…"),
+                                    text: $agentSearchQuery
+                                )
+                                .font(ArmilTypography.body)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                if !agentSearchQuery.isEmpty {
+                                    Button {
+                                        agentSearchQuery = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .frame(width: 28, height: 28)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, ArmilSpacing.sm)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.surface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                            )
+                        }
+
+                        let filteredAgents = AgentPickerPolicy.filter(agents: agents, query: agentSearchQuery)
+                        let partitioned = AgentPickerPolicy.partitionForHandoff(agents: filteredAgents, session: session)
+
+                        if partitioned.isEmpty {
+                            Text(appState.t("未找到匹配的引擎", "No matching agents"))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .padding(.vertical, ArmilSpacing.xs)
+                        } else {
+                            VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                                if let current = partitioned.current {
+                                    handoffAgentRow(
+                                        agent: current,
+                                        session: session,
+                                        isCurrent: true,
+                                        isPicked: false,
+                                        isParticipated: false,
+                                        isReadOnly: isReadOnly
+                                    )
+                                }
+
+                                if !partitioned.previouslyParticipated.isEmpty {
+                                    Text(appState.t("曾参与本会话（优先原生接回）", "Previously in Session (Native Resume)"))
+                                        .font(ArmilTypography.body)
+                                        .foregroundStyle(ArmilColors.textSecondary)
+                                        .padding(.top, 2)
+
+                                    VStack(spacing: ArmilSpacing.xs) {
+                                        ForEach(partitioned.previouslyParticipated, id: \.id) { agent in
+                                            handoffAgentRow(
+                                                agent: agent,
+                                                session: session,
+                                                isCurrent: false,
+                                                isPicked: selectedTargetAgentId == agent.id,
+                                                isParticipated: true,
+                                                isReadOnly: isReadOnly
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if !partitioned.otherEnabled.isEmpty {
+                                    if !partitioned.previouslyParticipated.isEmpty {
+                                        Text(appState.t("其他已启用引擎", "Other Enabled Agents"))
+                                            .font(ArmilTypography.body)
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .padding(.top, 2)
+                                    }
+
+                                    VStack(spacing: ArmilSpacing.xs) {
+                                        ForEach(partitioned.otherEnabled, id: \.id) { agent in
+                                            handoffAgentRow(
+                                                agent: agent,
+                                                session: session,
+                                                isCurrent: false,
+                                                isPicked: selectedTargetAgentId == agent.id,
+                                                isParticipated: false,
+                                                isReadOnly: isReadOnly
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Single-line neutral preflight degradation notice (zero space when empty) + Confirm button
+                        if let targetId = selectedTargetAgentId,
+                           let targetAgent = agents.first(where: { $0.id == targetId }),
+                           targetAgent.id != session.agentId {
+                            VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                                if let notice = preflightResult?.noticeText, !notice.isEmpty {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Image(systemName: "info.circle")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .padding(.top, 2)
+                                        Text(notice)
+                                            .font(ArmilTypography.body)
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(ArmilSpacing.xs)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                            .fill(ArmilColors.surface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                            .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                    )
+                                }
+
                                 Button {
-                                    guard !isCurrent else { return }
                                     let cleaned = handoffNote.trimmingCharacters(in: .whitespacesAndNewlines)
                                     triggerHandoff(
                                         session: session,
-                                        targetAgentId: agent.id,
-                                        targetAgentName: agent.name,
+                                        targetAgentId: targetAgent.id,
+                                        targetAgentName: targetAgent.preferredDisplayName,
                                         note: cleaned.isEmpty ? nil : cleaned,
                                         stopActiveDelegations: false
                                     )
                                 } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(agent.name)
-                                                .font(ArmilTypography.bodyLgMedium)
-                                                .foregroundStyle(isCurrent ? ArmilColors.accent : ArmilColors.textPrimary)
-                                            Text(agent.id)
-                                                .font(ArmilTypography.code)
-                                                .foregroundStyle(ArmilColors.textSecondary)
-                                        }
-                                        Spacer()
-                                        if isCurrent {
-                                            ArmilTag(appState.t("当前", "Active"), tone: .accent)
-                                        } else if isSubmittingHandoff {
+                                    HStack(spacing: ArmilSpacing.xs) {
+                                        if isSubmittingHandoff || isLoadingPreflight {
                                             ProgressView()
+                                                .tint(ArmilColors.onAccent)
                                                 .controlSize(.small)
-                                        } else {
-                                            Text(willQueue
-                                                 ? appState.t("排队交接", "Queue")
-                                                 : appState.t("立即交接", "Switch"))
-                                                .font(ArmilTypography.bodyMedium)
-                                                .foregroundStyle(ArmilColors.accent)
                                         }
+                                        Text(willQueue
+                                             ? appState.t("排队交接至 \(targetAgent.preferredDisplayName)", "Queue Handoff to \(targetAgent.preferredDisplayName)")
+                                             : appState.t("确认交接至 \(targetAgent.preferredDisplayName)", "Switch to \(targetAgent.preferredDisplayName)"))
+                                            .font(ArmilTypography.bodyLgMedium)
                                     }
-                                    .padding(ArmilSpacing.sm)
+                                    .foregroundStyle(ArmilColors.onAccent)
+                                    .frame(maxWidth: .infinity)
                                     .frame(minHeight: ArmilSpacing.minTouchTarget)
                                     .background(
                                         RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                            .fill(ArmilColors.surface)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                            .strokeBorder(isCurrent ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+                                            .fill(ArmilColors.accent)
                                     )
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(isCurrent || isReadOnly || isSubmittingHandoff)
+                                .disabled(isReadOnly || isSubmittingHandoff)
                             }
+                            .padding(.top, ArmilSpacing.xs)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func handoffAgentRow(
+        agent: AgentDescriptor,
+        session: CockpitSession,
+        isCurrent: Bool,
+        isPicked: Bool,
+        isParticipated: Bool,
+        isReadOnly: Bool
+    ) -> some View {
+        let canNative = AgentPickerPolicy.canNativeResume(agent: agent, in: session)
+        let isSummaryOnly = agent.capabilities?.nativeResume == NativeResumeCapability.none
+        let safetyTier = agent.resolvedSafetyTier ?? appState.engineStatus(for: agent.resolvedEngine)?.safetyTier
+
+        return Button {
+            guard !isCurrent else { return }
+            selectTargetForPreflight(session: session, agent: agent)
+        } label: {
+            HStack(spacing: ArmilSpacing.sm) {
+                AgentBrandIconView(
+                    agent: agent,
+                    size: 18,
+                    color: (isCurrent || isPicked) ? ArmilColors.accent : ArmilColors.textPrimary
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(agent.preferredDisplayName)
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle((isCurrent || isPicked) ? ArmilColors.accent : ArmilColors.textPrimary)
+                            .lineLimit(1)
+                        if let safetyTier {
+                            ArmilTag(safetyTier.badgeTitle(language: appState.language), tone: .neutral)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text(agent.resolvedEngine)
+                            .font(ArmilTypography.code)
+                            .foregroundStyle(ArmilColors.textSecondary)
+                        if isParticipated {
+                            Text(canNative
+                                 ? appState.t("· 原生接回", "· Native resume")
+                                 : appState.t("· 16K 摘要接力", "· 16K briefing"))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                        } else if isSummaryOnly {
+                            Text(appState.t("· 16K 摘要接力", "· 16K briefing"))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                        }
+                    }
+                }
+                Spacer()
+                if isCurrent {
+                    ArmilTag(appState.t("当前", "Active"), tone: .accent)
+                } else if isPicked {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(ArmilColors.accent)
+                } else {
+                    Image(systemName: "circle")
+                        .foregroundStyle(ArmilColors.border)
+                }
+            }
+            .padding(ArmilSpacing.sm)
+            .frame(minHeight: ArmilSpacing.minTouchTarget)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .fill(isPicked ? ArmilColors.accentSoft : ArmilColors.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .strokeBorder((isCurrent || isPicked) ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isCurrent || isReadOnly || isSubmittingHandoff)
+    }
+
+    private func selectTargetForPreflight(session: CockpitSession, agent: AgentDescriptor) {
+        selectedTargetAgentId = agent.id
+        preflightResult = nil
+        preflightTask?.cancel()
+        isLoadingPreflight = true
+        let targetId = agent.id
+        preflightTask = Task {
+            let result = await appState.fetchHandoffPreflight(
+                session: session,
+                targetAgentId: targetId,
+                mode: "inplace"
+            )
+            guard !Task.isCancelled, selectedTargetAgentId == targetId else { return }
+            preflightResult = result
+            isLoadingPreflight = false
         }
     }
 
@@ -447,6 +713,8 @@ public struct ModelAgentSheet: View {
             switch outcome {
             case .accepted:
                 handoffNote = ""
+                selectedTargetAgentId = nil
+                preflightResult = nil
                 activeDelegationPrompt = nil
             case .requiresStopActiveDelegations(let message, let delegations):
                 activeDelegationPrompt = ActiveDelegationConfirmContext(
@@ -463,7 +731,7 @@ public struct ModelAgentSheet: View {
     }
 
     private func agentDisplayName(for agentId: String) -> String {
-        appState.agentDescriptor(for: agentId)?.name ?? agentId
+        appState.agentDescriptor(for: agentId)?.preferredDisplayName ?? agentId
     }
 
     private func availableAgentsForHandoff(session: CockpitSession) -> [AgentDescriptor] {

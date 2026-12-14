@@ -214,17 +214,26 @@ public struct ArchiveSessionsView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
+                    let agentDesc = appState.agentDescriptor(for: session.agentId)
                     let parts = [
-                        session.agentId,
+                        agentDesc?.preferredDisplayName ?? session.agentId,
                         session.model,
                         session.turns.isEmpty ? nil : appState.t("\(session.turns.count) 轮对话", "\(session.turns.count) turns"),
                         session.status == .accepted ? appState.t("只读", "Read-only") : nil,
                     ].compactMap { $0 }.filter { !$0.isEmpty }
                     if !parts.isEmpty {
-                        Text(parts.joined(separator: " · "))
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            AgentBrandIconView(
+                                agent: agentDesc,
+                                fallbackAgentId: session.agentId,
+                                size: 12,
+                                color: ArmilColors.textSecondary
+                            )
+                            Text(parts.joined(separator: " · "))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Reicon("chevron.right", color: ArmilColors.textSecondary)

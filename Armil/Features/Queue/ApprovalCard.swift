@@ -85,6 +85,39 @@ public struct ApprovalCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
+                    if !approval.safetyHits.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(approval.safetyHits.enumerated()), id: \.offset) { _, hit in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        ArmilTag(hit.label.isEmpty ? hit.code : hit.label, tone: .stop)
+                                        if let target = hit.matchedTarget, !target.isEmpty {
+                                            Text(target)
+                                                .font(ArmilTypography.code)
+                                                .foregroundStyle(ArmilColors.stop)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    if !hit.reason.isEmpty {
+                                        Text(hit.reason)
+                                            .font(ArmilTypography.body)
+                                            .foregroundStyle(ArmilColors.textPrimary)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(ArmilSpacing.sm)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.stopSoft)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .strokeBorder(ArmilColors.stop.opacity(0.4), lineWidth: 1)
+                        )
+                    }
+
                     if let command = approval.command, !command.isEmpty {
                         Text(command)
                             .font(ArmilTypography.code)

@@ -249,15 +249,22 @@ public struct ReviewCard: View {
                     onLeftConfirm: onFollowUp
                 )
             case .blocked(let reason):
-                Text(reason)
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textSecondary)
-                    .padding(ArmilSpacing.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                            .fill(ArmilColors.canvas)
-                    )
+                let isDeliveryGap = session.collaboration?.hasDeliveryGap == true
+                VStack(alignment: .leading, spacing: 6) {
+                    if isDeliveryGap {
+                        ArmilTag(lang.t("交付缺口 · 暂不可验收", "Delivery Gap · Cannot Accept"), tone: .stop)
+                    }
+                    Text(reason)
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(isDeliveryGap ? ArmilColors.stop : ArmilColors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(ArmilSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .fill(isDeliveryGap ? ArmilColors.stopSoft : ArmilColors.canvas)
+                )
             }
         }
         .padding(ArmilSpacing.md)

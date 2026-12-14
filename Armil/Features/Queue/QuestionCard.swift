@@ -78,6 +78,11 @@ public struct QuestionCard: View {
             if !items.isEmpty {
                 let current = items[safeIndex]
                 VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                    if let header = current.header, !header.isEmpty, header != current.prompt {
+                        Text(header)
+                            .font(ArmilTypography.bodyMedium)
+                            .foregroundStyle(ArmilColors.textSecondary)
+                    }
                     Text(current.prompt)
                         .font(ArmilTypography.bodyLgMedium)
                         .foregroundStyle(ArmilColors.textPrimary)
@@ -124,17 +129,23 @@ public struct QuestionCard: View {
                         }
                     }
 
-                    if current.allowCustomText {
-                        TextField(
-                            lang.t("或输入自定义回答（优先生效）…", "Or type a custom answer (overrides chip)…"),
-                            text: Binding(
-                                get: { customTexts[current.id] ?? "" },
-                                set: { customTexts[current.id] = $0 }
-                            ),
-                            axis: .vertical
+                    if current.allowCustomText || current.options.isEmpty {
+                        let placeholder = current.options.isEmpty
+                            ? lang.t("请输入回答…", "Type your answer…")
+                            : lang.t("或输入自定义回答（优先生效）…", "Or type a custom answer (overrides chip)…")
+                        let textBinding = Binding(
+                            get: { customTexts[current.id] ?? "" },
+                            set: { customTexts[current.id] = $0 }
                         )
+                        Group {
+                            if current.isSecret {
+                                SecureField(placeholder, text: textBinding)
+                            } else {
+                                TextField(placeholder, text: textBinding, axis: .vertical)
+                                    .lineLimit(1...4)
+                            }
+                        }
                         .font(ArmilTypography.body)
-                        .lineLimit(1...3)
                         .padding(ArmilSpacing.sm)
                         .frame(minHeight: ArmilSpacing.minTouchTarget)
                         .background(

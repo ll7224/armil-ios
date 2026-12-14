@@ -98,17 +98,23 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         redacted: Bool,
         language: ArmilLanguage
     ) {
-        let currentKeys: [(key: String, session: CockpitSession, eventKind: String)] = actionableQueue.compactMap { session in
+        let currentKeys: [(key: String, session: CockpitSession, eventKind: String, subtitle: String?)] = actionableQueue.compactMap { session in
             guard let cardKind = SessionPolicy.focusCardKind(for: session) else { return nil }
             let eventKind: String
             let uniqueToken: String
+            var subtitle: String? = nil
             switch cardKind {
             case .approval(let approval):
                 eventKind = "approval"
                 uniqueToken = "approval:\(session.workItemId):\(approval.requestId)"
             case .delegationApproval(let child):
-                eventKind = "delegation_approval"
-                uniqueToken = "delegation:\(session.workItemId):\(child.id)"
+                eventKind = child.isStartApproval ? "delegation_start" : "delegation_approval"
+                uniqueToken = "delegation:\(session.workItemId):\(child.id):\(child.kind ?? "approval")"
+                subtitle = child.delegationTitle
+            case .delegationAttention(let attention):
+                eventKind = attention.deepLinkEvent.rawValue
+                uniqueToken = "v3:\(session.workItemId):\(attention.id)"
+                subtitle = attention.headline(language: language)
             case .question(let question):
                 eventKind = "question"
                 uniqueToken = "question:\(session.workItemId):\(question.requestId)"
@@ -119,7 +125,7 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
                 eventKind = "review"
                 uniqueToken = "review:\(session.workItemId):\(session.attempts):\(session.turns.last?.round ?? 0)"
             }
-            return (uniqueToken, session, eventKind)
+            return (uniqueToken, session, eventKind, subtitle)
         }
 
         let currentKeySet = Set(currentKeys.map(\.key))
@@ -146,6 +152,7 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
                 identifier: entry.key,
                 session: entry.session,
                 eventKind: entry.eventKind,
+                customDetail: entry.subtitle,
                 redacted: redacted,
                 language: language
             )
@@ -199,6 +206,7 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         identifier: String,
         session: CockpitSession,
         eventKind: String,
+        customDetail: String? = nil,
         redacted: Bool,
         language: ArmilLanguage
     ) {
@@ -207,8 +215,14 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         switch eventKind {
         case "approval":
             eventTitle = language.t("需要工具审批", "Tool approval needed")
+        case "delegation_start":
+            eventTitle = language.t("协作子任务待启动确认", "Delegation start confirmation needed")
         case "delegation_approval":
             eventTitle = language.t("协作子任务待审批", "Subtask approval needed")
+        case "delegation_takeover":
+            eventTitle = language.t("子任务由你接管", "Subtask taken over by you")
+        case "delegation_attention":
+            eventTitle = language.t("协作子任务需要处理", "Collaboration subtask needs attention")
         case "question":
             eventTitle = language.t("等待你回答问题", "Waiting for your reply")
         case "review":
@@ -222,8 +236,8 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
             content.body = eventTitle
         } else {
             content.title = "\(session.callsign) · \(eventTitle)"
-            let detail = session.title.isEmpty ? session.projectName : session.title
-            content.body = detail
+            let fallbackDetail = session.title.isEmpty ? session.projectName : session.title
+            content.body = (customDetail?.isEmpty == false) ? (customDetail ?? fallbackDetail) : fallbackDetail
         }
 
         content.sound = .default

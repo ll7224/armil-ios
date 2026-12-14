@@ -11,8 +11,10 @@ public struct NewTaskSheet: View {
 
     @State private var selectedProjectId: String = ""
     @State private var selectedAgentId: String = ""
+    @State private var agentSearchQuery: String = ""
     @State private var selectedModelId: String = ""
     @State private var selectedEffort: String? = nil
+    @State private var selectedServiceTier: String? = nil
     @State private var requestedWorkspaceMode: WorkspaceMode = .local
     @State private var permissionMode: PermissionMode = .auto
     @State private var enableGoal: Bool = false
@@ -99,29 +101,105 @@ public struct NewTaskSheet: View {
                             }
                         }
 
-                        // 2. Agent Picker
-                        sectionLabel(appState.t("引擎（Agent）", "Agent"))
-                        HStack(spacing: ArmilSpacing.xs) {
-                            ForEach(availableAgents) { agent in
-                                let isSelected = agent.id == selectedAgentId
-                                Button {
-                                    selectAgent(agent)
-                                } label: {
-                                    Text(agent.name)
-                                        .font(ArmilTypography.bodyMedium)
-                                        .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                                .fill(isSelected ? ArmilColors.accent : ArmilColors.surface)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                                .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
-                                        )
+                        // 2. Agent Picker (sortOrder + monochrome brand icons + searchable when > 4)
+                        HStack {
+                            sectionLabel(appState.t("引擎（Agent）", "Agent"))
+                            Spacer()
+                            if availableAgents.count > 1 {
+                                Text("\(availableAgents.count)")
+                                    .font(ArmilTypography.code)
+                                    .monospacedDigit()
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                            }
+                        }
+                        if availableAgents.isEmpty {
+                            Text(appState.t("Mac Core 尚未启用适用于此项目的引擎，请在桌面端启用后同步。", "No enabled agents for this project. Enable engines on Mac Desktop."))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .padding(ArmilSpacing.sm)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.surface)
+                                )
+                        } else {
+                            if AgentPickerPolicy.shouldShowSearchBar(agentCount: availableAgents.count) {
+                                HStack(spacing: ArmilSpacing.xs) {
+                                    Reicon("magnifyingglass", color: ArmilColors.textSecondary)
+                                    TextField(
+                                        appState.t("搜索引擎名称或标识（如 DSH、OMP、Claude）…", "Search engine name or ID…"),
+                                        text: $agentSearchQuery
+                                    )
+                                    .font(ArmilTypography.body)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    if !agentSearchQuery.isEmpty {
+                                        Button {
+                                            agentSearchQuery = ""
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(ArmilColors.textSecondary)
+                                                .frame(width: 28, height: 28)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, ArmilSpacing.sm)
+                                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.surface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                )
+                            }
+
+                            let filteredAgents = AgentPickerPolicy.filter(agents: availableAgents, query: agentSearchQuery)
+                            if filteredAgents.isEmpty {
+                                Text(appState.t("未找到匹配的引擎", "No matching agents"))
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                                    .padding(.vertical, ArmilSpacing.xs)
+                            } else {
+                                let columns = [
+                                    GridItem(.flexible(), spacing: ArmilSpacing.xs),
+                                    GridItem(.flexible(), spacing: ArmilSpacing.xs),
+                                ]
+                                LazyVGrid(columns: columns, spacing: ArmilSpacing.xs) {
+                                    ForEach(filteredAgents) { agent in
+                                        let isSelected = agent.id == selectedAgentId
+                                        Button {
+                                            selectAgent(agent)
+                                        } label: {
+                                            HStack(spacing: ArmilSpacing.xs) {
+                                                AgentBrandIconView(
+                                                    agent: agent,
+                                                    size: 16,
+                                                    color: isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary
+                                                )
+                                                Text(agent.preferredDisplayName)
+                                                    .font(ArmilTypography.bodyMedium)
+                                                    .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 0)
+                                            }
+                                            .padding(.horizontal, ArmilSpacing.sm)
+                                            .frame(maxWidth: .infinity)
+                                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                    .fill(isSelected ? ArmilColors.accent : ArmilColors.surface)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                    .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
                         }
 
@@ -129,7 +207,7 @@ public struct NewTaskSheet: View {
                         if let agent = currentAgent {
                             ModelCompactSelectorSection(
                                 sectionTitle: appState.t("模型", "Model"),
-                                agentName: agent.name,
+                                agentName: agent.preferredDisplayName,
                                 agentId: agent.id,
                                 models: agent.models,
                                 selectedModelId: selectedModelId,
@@ -142,6 +220,12 @@ public struct NewTaskSheet: View {
                                         currentEffort: selectedEffort,
                                         targetModel: model
                                     )
+                                    let tiers = SessionCapabilityPolicy.supportedServiceTiers(agent: agent, model: model)
+                                    if let currentTier = selectedServiceTier, tiers.contains(where: { $0.id == currentTier }) {
+                                        // keep current tier
+                                    } else {
+                                        selectedServiceTier = model.defaultServiceTier ?? tiers.first?.id
+                                    }
                                     appState.recordRecentModel(model.id, for: agent.id)
                                 },
                                 onTogglePin: { modelId in
@@ -149,12 +233,17 @@ public struct NewTaskSheet: View {
                                 }
                             )
 
-                            if let activeModel = agent.models.first(where: { $0.id == selectedModelId }),
-                               !activeModel.supportedEfforts.isEmpty {
+                            let activeModel = agent.models.first(where: { $0.id == selectedModelId })
+                            let supportedEfforts = SessionCapabilityPolicy.supportedEfforts(
+                                session: nil,
+                                agent: agent,
+                                model: activeModel
+                            )
+                            if !supportedEfforts.isEmpty {
                                 VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
                                     sectionLabel(appState.t("推理强度", "Effort"))
                                     HStack(spacing: ArmilSpacing.xs) {
-                                        ForEach(activeModel.supportedEfforts, id: \.self) { effort in
+                                        ForEach(supportedEfforts, id: \.self) { effort in
                                             let isSelected = selectedEffort == effort
                                             Button {
                                                 selectedEffort = effort
@@ -162,6 +251,41 @@ public struct NewTaskSheet: View {
                                                 Text(effort.capitalized)
                                                     .font(ArmilTypography.bodyMedium)
                                                     .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                            .fill(isSelected ? ArmilColors.accent : ArmilColors.surface)
+                                                    )
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                                            .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+
+                            let supportedTiers = SessionCapabilityPolicy.supportedServiceTiers(
+                                session: nil,
+                                agent: agent,
+                                model: activeModel
+                            )
+                            if !supportedTiers.isEmpty {
+                                VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                                    sectionLabel(appState.t("速度档位", "Service Tier"))
+                                    HStack(spacing: ArmilSpacing.xs) {
+                                        ForEach(supportedTiers) { tier in
+                                            let isSelected = selectedServiceTier == tier.id
+                                            Button {
+                                                selectedServiceTier = tier.id
+                                            } label: {
+                                                Text(tier.name)
+                                                    .font(ArmilTypography.bodyMedium)
+                                                    .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
+                                                    .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
                                                     .frame(minHeight: ArmilSpacing.minTouchTarget)
                                                     .background(
@@ -215,10 +339,11 @@ public struct NewTaskSheet: View {
                             }
                         }
 
-                        // 5. Permission Mode (`auto` default)
+                        // 5. Permission Mode (capability-driven per selected agent)
+                        let allowedPermissions = SessionCapabilityPolicy.availablePermissionModes(for: currentAgent)
                         sectionLabel(appState.t("权限模式", "Permission Mode"))
                         HStack(spacing: ArmilSpacing.xs) {
-                            ForEach(PermissionMode.allCases, id: \.self) { mode in
+                            ForEach(allowedPermissions, id: \.self) { mode in
                                 let isSelected = permissionMode == mode
                                 Button {
                                     permissionMode = mode
@@ -254,33 +379,44 @@ public struct NewTaskSheet: View {
                             }
                         }
 
-                        // 6. Optional Goal Toggle
-                        Toggle(isOn: $enableGoal) {
-                            Text(appState.t("开启目标模式（Goal）", "Enable Goal Mode"))
-                                .font(ArmilTypography.bodyLgMedium)
-                                .foregroundStyle(ArmilColors.textPrimary)
+                        if SessionCapabilityPolicy.showsL3SnapshotPermissionHint(for: currentAgent) {
+                            Text(appState.t(
+                                "当前引擎仅支持自动执行 · L3 Git 快照审计（无宿主工具审批）",
+                                "This engine runs in Auto mode only · L3 Git snapshot audit (no host tool approval)"
+                            ))
+                            .font(ArmilTypography.body)
+                            .foregroundStyle(ArmilColors.textSecondary)
                         }
-                        .tint(ArmilColors.accent)
-                        .padding(ArmilSpacing.sm)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                .fill(ArmilColors.surface)
-                        )
 
-                        if enableGoal {
-                            TextField(appState.t("目标终点（开启 Goal 时必填）…", "Goal objective (required when Goal Mode is on)…"), text: $goalObjective, axis: .vertical)
-                                .font(ArmilTypography.body)
-                                .lineLimit(2...4)
-                                .padding(ArmilSpacing.sm)
-                                .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                        .fill(ArmilColors.surface)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                        .strokeBorder(ArmilColors.border, lineWidth: 1)
-                                )
+                        // 6. Optional Goal Toggle (hidden when `capabilities.goalMode == "none"`)
+                        if SessionCapabilityPolicy.supportsGoalMode(agent: currentAgent) {
+                            Toggle(isOn: $enableGoal) {
+                                Text(appState.t("开启目标模式（Goal）", "Enable Goal Mode"))
+                                    .font(ArmilTypography.bodyLgMedium)
+                                    .foregroundStyle(ArmilColors.textPrimary)
+                            }
+                            .tint(ArmilColors.accent)
+                            .padding(ArmilSpacing.sm)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.surface)
+                            )
+
+                            if enableGoal {
+                                TextField(appState.t("目标终点（开启 Goal 时必填）…", "Goal objective (required when Goal Mode is on)…"), text: $goalObjective, axis: .vertical)
+                                    .font(ArmilTypography.body)
+                                    .lineLimit(2...4)
+                                    .padding(ArmilSpacing.sm)
+                                    .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                            .fill(ArmilColors.surface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                            .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                    )
+                            }
                         }
 
                         // 7. Task Prompt Body
@@ -361,7 +497,10 @@ public struct NewTaskSheet: View {
                 forProjectId: selectedProjectId
             )
         }
-        return EngineKind.allCases.map {
+        guard !appState.supportsDynamicEngines else {
+            return []
+        }
+        return EngineKind.legacyBuiltins.map {
             AgentDescriptor(id: $0.rawValue, name: $0.displayName)
         }
     }
@@ -399,10 +538,22 @@ public struct NewTaskSheet: View {
         selectedAgentId = agent.id
         if let firstModel = agent.models.first {
             selectedModelId = firstModel.id
-            selectedEffort = firstModel.defaultEffort ?? firstModel.supportedEfforts.first
+            let efforts = SessionCapabilityPolicy.supportedEfforts(session: nil, agent: agent, model: firstModel)
+            selectedEffort = efforts.isEmpty ? nil : (firstModel.defaultEffort ?? efforts.first)
+            let tiers = SessionCapabilityPolicy.supportedServiceTiers(session: nil, agent: agent, model: firstModel)
+            selectedServiceTier = tiers.isEmpty ? nil : (firstModel.defaultServiceTier ?? tiers.first?.id)
         } else {
             selectedModelId = ""
             selectedEffort = nil
+            selectedServiceTier = nil
+        }
+        let allowedModes = SessionCapabilityPolicy.availablePermissionModes(for: agent)
+        if !allowedModes.contains(permissionMode) {
+            permissionMode = SessionCapabilityPolicy.defaultPermissionMode(for: agent)
+        }
+        if !SessionCapabilityPolicy.supportsGoalMode(agent: agent) {
+            enableGoal = false
+            goalObjective = ""
         }
     }
 
@@ -412,7 +563,8 @@ public struct NewTaskSheet: View {
             requested: requestedWorkspaceMode,
             project: project
         )
-        let goalPayload: GoalModeCreatePayload? = enableGoal
+        let supportsGoal = SessionCapabilityPolicy.supportsGoalMode(agent: currentAgent)
+        let goalPayload: GoalModeCreatePayload? = (supportsGoal && enableGoal)
             ? GoalModeCreatePayload(
                 enabled: true,
                 objective: goalObjective.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -425,6 +577,7 @@ public struct NewTaskSheet: View {
             developAgentId: selectedAgentId,
             model: selectedModelId,
             effort: selectedEffort,
+            serviceTier: selectedServiceTier,
             permissionMode: permissionMode,
             goalMode: goalPayload,
             body: taskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)

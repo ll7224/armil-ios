@@ -682,4 +682,938 @@ final class ProtocolModelsTests: XCTestCase {
         XCTAssertEqual(timelineResp.turns[0].events.map(\.kind), ["user", "tool", "commentary", "error", "assistant"])
         XCTAssertEqual(timelineResp.turns[0].events[2].text, "已定位折叠逻辑。")
     }
+
+    // MARK: - IOS-MA-01 Multi-Agent Open Platform Codable & Wire Compatibility
+
+    func testDecodesOpenMultiAgentCockpitWithDshOmpAndCustomEngines() throws {
+        let json = """
+        {
+          "projects": [
+            {
+              "id": "proj_multi",
+              "name": "armil",
+              "gitRoot": "/Users/Apple/code/armil",
+              "isGitRepo": true,
+              "accountPolicies": {
+                "claude-code": { "engine": "claude-code", "mode": "allowlist", "allowedAccountIds": ["acc_claude_1"] },
+                "dsh": { "engine": "dsh", "mode": "allowlist", "allowedAccountIds": ["dsh_env_prod"] },
+                "custom:corp-agent": { "engine": "custom:corp-agent", "mode": "inherit" }
+              }
+            }
+          ],
+          "engines": [
+            {
+              "engine": "omp",
+              "displayName": "Oh My Pi",
+              "shortName": "OMP",
+              "iconKey": "omp",
+              "protocol": "pi-rpc",
+              "category": "community",
+              "sortOrder": 30,
+              "safetyTier": "L3-snapshot",
+              "enabled": true,
+              "installed": true,
+              "routeKind": "official",
+              "routeLabel": "OMP Host",
+              "quotaState": "unsupported",
+              "modelCount": 2,
+              "capabilities": {
+                "streaming": true,
+                "interrupt": true,
+                "nativeResume": "session-file",
+                "images": "native",
+                "modelSwitch": "live-rpc",
+                "allowCustomModel": true,
+                "effort": true,
+                "serviceTier": false,
+                "permissionModes": ["auto"],
+                "hostApproval": "none",
+                "accountPool": "host-only",
+                "goalMode": "none",
+                "terminalHandoff": "open-cwd",
+                "collaboration": { "asParent": "cli", "asChild": true, "safetyTier": "L3-snapshot" }
+              }
+            },
+            {
+              "engine": "dsh",
+              "displayName": "Doubao Shell",
+              "shortName": "DSH",
+              "iconKey": "dsh",
+              "protocol": "acp",
+              "category": "cn-domestic",
+              "sortOrder": 10,
+              "safetyTier": "L2-host-gate",
+              "enabled": true,
+              "installed": true,
+              "activeAccountId": "dsh_env_prod",
+              "activeAccountName": "生产配置",
+              "routeKind": "api-key",
+              "routeLabel": "Env Profile",
+              "quotaState": "unsupported",
+              "modelCount": 3,
+              "accountsPreview": [
+                { "id": "dsh_env_prod", "label": "生产配置", "kind": "env_profile", "status": "ready", "isDefault": true, "routeLabel": "volcengine" },
+                { "id": "dsh_env_staging", "label": "预发配置", "kind": "env_profile", "status": "ready", "isDefault": false }
+              ],
+              "capabilities": {
+                "streaming": true,
+                "interrupt": true,
+                "nativeResume": "session-id",
+                "images": "path-fallback",
+                "modelSwitch": "next-turn",
+                "allowCustomModel": true,
+                "effort": false,
+                "serviceTier": false,
+                "permissionModes": ["default", "auto", "bypassPermissions"],
+                "hostApproval": "acp-host",
+                "accountPool": "env-profiles",
+                "goalMode": "none",
+                "terminalHandoff": "open-cwd",
+                "collaboration": { "asParent": "mcp", "asChild": true, "safetyTier": "L2-host-gate" }
+              }
+            },
+            {
+              "engine": "custom:corp-agent",
+              "displayName": "Corp Internal Agent",
+              "shortName": "Corp",
+              "iconKey": "custom",
+              "protocol": "future-wire-v2",
+              "category": "custom",
+              "sortOrder": 50,
+              "safetyTier": "L4-future-tier",
+              "enabled": true,
+              "installed": true,
+              "routeKind": "enterprise-gateway",
+              "routeLabel": "Corp Gateway",
+              "quotaState": "future-quota",
+              "modelCount": 1,
+              "capabilities": {
+                "streaming": true,
+                "interrupt": true,
+                "nativeResume": "none",
+                "images": "none",
+                "modelSwitch": "restart-only",
+                "allowCustomModel": true,
+                "effort": false,
+                "serviceTier": true,
+                "permissionModes": ["auto", "futureMode"],
+                "hostApproval": "acp-host",
+                "accountPool": "future-pool",
+                "goalMode": "none",
+                "terminalHandoff": "none",
+                "collaboration": { "asParent": "mcp", "asChild": true, "safetyTier": "L2-host-gate" }
+              }
+            }
+          ],
+          "agents": [
+            {
+              "id": "local-omp",
+              "name": "Oh My Pi",
+              "engine": "omp",
+              "models": [
+                { "value": "anthropic/claude-sonnet-4-5", "label": "Claude Sonnet 4.5", "supportedEfforts": ["low", "high"] }
+              ]
+            },
+            {
+              "id": "local-dsh",
+              "name": "Doubao Shell",
+              "engine": "dsh",
+              "models": [
+                { "value": "doubao-seed-code", "label": "Doubao Seed Code" }
+              ]
+            },
+            {
+              "id": "local-custom:corp-agent",
+              "name": "Corp Internal Agent",
+              "engine": "custom:corp-agent",
+              "models": [
+                {
+                  "value": "corp-pro-1",
+                  "label": "Corp Pro 1",
+                  "serviceTiers": [
+                    { "id": "default", "name": "Standard" },
+                    { "id": "priority", "name": "Fast", "description": "Low latency" }
+                  ],
+                  "defaultServiceTier": "default"
+                }
+              ]
+            }
+          ],
+          "items": [
+            {
+              "workItem": {
+                "id": "wi_omp_q",
+                "title": "OMP Pi-RPC Session",
+                "projectId": "proj_multi",
+                "requestedAgents": { "develop": "local-omp" }
+              },
+              "stage": {
+                "id": "st_omp_q",
+                "workItemId": "wi_omp_q",
+                "agentId": "local-omp",
+                "attempts": 1,
+                "status": "running"
+              },
+              "session": {
+                "stageId": "st_omp_q",
+                "attempt": 1,
+                "state": "waiting_approval",
+                "permissionMode": "auto",
+                "model": { "requested": "anthropic/claude-sonnet-4-5", "value": "anthropic/claude-sonnet-4-5", "source": "pi-rpc" },
+                "effort": { "requested": "high", "value": "high", "supported": ["low", "high"] },
+                "contextUsage": { "usedTokens": 42000, "windowTokens": 200000, "source": "pi-rpc" },
+                "nativeAgents": {
+                  "local-dsh": { "engine": "dsh", "nativeSessionId": "acp_sess_99", "lastUsedAt": "2026-12-11T10:00:00Z" }
+                },
+                "approvals": [
+                  {
+                    "id": "pi_ui_1",
+                    "tool": "extension_ui_request",
+                    "detail": "Select deploy target",
+                    "status": "pending",
+                    "questions": [
+                      {
+                        "id": "value",
+                        "header": "Target",
+                        "question": "Pick deployment environment",
+                        "options": [
+                          { "label": "staging", "description": "Pre-production" },
+                          { "label": "prod", "description": "Production" }
+                        ],
+                        "isOther": false,
+                        "isSecret": false
+                      },
+                      {
+                        "id": "token",
+                        "header": "API Key",
+                        "question": "Enter release secret",
+                        "isOther": true,
+                        "isSecret": true
+                      }
+                    ]
+                  }
+                ],
+                "rounds": [
+                  {
+                    "number": 1,
+                    "agent": { "id": "local-dsh", "engine": "dsh" },
+                    "inputs": [{ "seq": 1, "text": "Inspect build" }],
+                    "conclusion": "Checked with DSH"
+                  }
+                ],
+                "collaboration": {
+                  "policy": {
+                    "enabled": true,
+                    "strategy": "dual_review",
+                    "strategyScope": "session",
+                    "reviewers": [
+                      { "agentId": "local-dsh", "focus": "security" }
+                    ],
+                    "maxDelegationsPerChain": 6
+                  },
+                  "activeChainUsed": 1,
+                  "activeChainLimit": 6,
+                  "autoResumePaused": false,
+                  "delegations": [
+                    {
+                      "id": "del_dsh",
+                      "childStageId": "st_child_dsh",
+                      "targetAgentId": "local-dsh",
+                      "targetEngine": "dsh",
+                      "mode": "readonly",
+                      "title": "DSH 安全复核",
+                      "status": "waiting_approval"
+                    }
+                  ],
+                  "pendingApprovals": [
+                    {
+                      "approvalId": "ap_redline",
+                      "childStageId": "st_child_dsh",
+                      "childAttempt": 2,
+                      "delegationId": "del_dsh",
+                      "targetAgentId": "local-dsh",
+                      "targetEngine": "dsh",
+                      "title": "DSH 安全复核",
+                      "tool": "Bash",
+                      "detail": "cat ~/.ssh/id_rsa",
+                      "kind": "approval",
+                      "safetyHits": [
+                        {
+                          "code": "sensitive_credentials",
+                          "label": "敏感凭据",
+                          "reason": "Attempted to read SSH private key",
+                          "matchedTarget": "~/.ssh/id_rsa"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "workItem": {
+                "id": "wi_custom",
+                "title": "Custom Agent Session",
+                "projectId": "proj_multi",
+                "requestedAgents": { "develop": "local-custom:corp-agent" }
+              },
+              "stage": {
+                "id": "st_custom",
+                "workItemId": "wi_custom",
+                "attempts": 1,
+                "status": "idle"
+              },
+              "session": {
+                "stageId": "st_custom",
+                "attempt": 1,
+                "state": "review",
+                "model": { "requested": "corp-pro-1", "value": "corp-pro-1", "source": "future-source" },
+                "serviceTier": {
+                  "requested": "priority",
+                  "value": "priority",
+                  "supported": [
+                    { "id": "default", "name": "Standard" },
+                    { "id": "priority", "name": "Fast" }
+                  ],
+                  "state": "on",
+                  "switchable": true
+                }
+              }
+            }
+          ]
+        }
+        """
+
+        let snapshot = try JSONDecoder().decode(CockpitSnapshot.self, from: Data(json.utf8))
+
+        // 1. Project accountPolicies keyed by arbitrary engine IDs
+        let project = try XCTUnwrap(snapshot.projects.first)
+        XCTAssertEqual(project.accountPolicies?["dsh"]?.mode, "allowlist")
+        XCTAssertEqual(project.accountPolicies?["dsh"]?.allowedAccountIds, ["dsh_env_prod"])
+        XCTAssertEqual(project.accountPolicies?["custom:corp-agent"]?.mode, "inherit")
+
+        // 2. Agents enriched from `engines[]` and sorted by `sortOrder` (dsh=10, omp=30, custom=50)
+        XCTAssertEqual(snapshot.agents.map(\.id), ["local-dsh", "local-omp", "local-custom:corp-agent"])
+        let dshAgent = snapshot.agents[0]
+        XCTAssertEqual(dshAgent.shortName, "DSH")
+        XCTAssertEqual(dshAgent.iconKey, "dsh")
+        XCTAssertEqual(dshAgent.protocolKind, .acp)
+        XCTAssertEqual(dshAgent.resolvedSafetyTier, .l2HostGate)
+        XCTAssertEqual(dshAgent.capabilities?.accountPool, .envProfiles)
+        XCTAssertEqual(dshAgent.capabilities?.images, .pathFallback)
+        XCTAssertEqual(dshAgent.capabilities?.goalMode, GoalModeCapability.none)
+        XCTAssertEqual(dshAgent.capabilities?.collaboration.asParent, .mcp)
+
+        let ompAgent = snapshot.agents[1]
+        XCTAssertEqual(ompAgent.protocolKind, .piRpc)
+        XCTAssertEqual(ompAgent.resolvedSafetyTier, .l3Snapshot)
+        XCTAssertEqual(ompAgent.capabilities?.permissionModes, ["auto"])
+        XCTAssertEqual(ompAgent.capabilities?.hostApproval, HostApprovalCapability.none)
+
+        let customAgent = snapshot.agents[2]
+        XCTAssertEqual(customAgent.resolvedEngine, "custom:corp-agent")
+        XCTAssertEqual(customAgent.protocolKind, .other("future-wire-v2"))
+        XCTAssertEqual(customAgent.resolvedSafetyTier, .other("L4-future-tier"))
+        XCTAssertEqual(customAgent.capabilities?.nativeResume, NativeResumeCapability.none)
+        XCTAssertEqual(customAgent.capabilities?.serviceTier, true)
+        XCTAssertEqual(customAgent.models.first?.serviceTiers.map(\.id), ["default", "priority"])
+
+        // 3. OMP session: pi-rpc source, Pi normalized questions (`isOther`, `isSecret`, `header`), nativeAgents, safetyHits
+        let ompSession = try XCTUnwrap(snapshot.sessions.first(where: { $0.workItemId == "wi_omp_q" }))
+        XCTAssertEqual(ompSession.modelSource, .piRpc)
+        XCTAssertEqual(ompSession.effortSupported, ["low", "high"])
+        XCTAssertEqual(ompSession.contextUsage?.source, .piRpc)
+        XCTAssertEqual(ompSession.contextUsage?.usedTokens, 42000)
+        XCTAssertNotNil(ompSession.nativeAgents["local-dsh"])
+        XCTAssertEqual(ompSession.turns.first?.agentId, "local-dsh")
+        XCTAssertEqual(ompSession.turns.first?.agentEngine, "dsh")
+
+        let pendingQ = try XCTUnwrap(ompSession.pendingQuestion)
+        XCTAssertEqual(pendingQ.requestId, "pi_ui_1")
+        XCTAssertEqual(pendingQ.questions.count, 2)
+        XCTAssertEqual(pendingQ.questions[0].header, "Target")
+        XCTAssertFalse(pendingQ.questions[0].allowCustomText)
+        XCTAssertFalse(pendingQ.questions[0].isSecret)
+        XCTAssertEqual(pendingQ.questions[1].header, "API Key")
+        XCTAssertTrue(pendingQ.questions[1].allowCustomText)
+        XCTAssertTrue(pendingQ.questions[1].isSecret)
+
+        let collab = try XCTUnwrap(ompSession.collaboration)
+        XCTAssertEqual(collab.policy.strategyScope, "session")
+        XCTAssertEqual(collab.policy.reviewers?.first?.agentId, "local-dsh")
+        XCTAssertEqual(collab.delegations.first?.engine, "dsh")
+        XCTAssertEqual(collab.delegations.first?.mode, "readonly")
+        let childAppr = try XCTUnwrap(collab.pendingApprovals.first)
+        XCTAssertEqual(childAppr.attempt, 2)
+        XCTAssertEqual(childAppr.engine, "dsh")
+        XCTAssertEqual(childAppr.safetyHits.first?.code, "sensitive_credentials")
+        XCTAssertEqual(childAppr.safetyHits.first?.matchedTarget, "~/.ssh/id_rsa")
+
+        // 4. Custom session: falls back to `workItem.requestedAgents["develop"]`, decodes unknown source & serviceTier
+        let customSession = try XCTUnwrap(snapshot.sessions.first(where: { $0.workItemId == "wi_custom" }))
+        XCTAssertEqual(customSession.agentId, "local-custom:corp-agent")
+        XCTAssertEqual(customSession.modelSource, .other("future-source"))
+        XCTAssertEqual(customSession.serviceTier?.value, "priority")
+        XCTAssertEqual(customSession.serviceTier?.state, "on")
+        XCTAssertEqual(customSession.serviceTier?.supported.map(\.id), ["default", "priority"])
+
+        // 5. Open EngineKind accepts non-builtin engines without failing
+        let customEngineKind = try JSONDecoder().decode(EngineKind.self, from: Data(#""local-custom:corp-agent""#.utf8))
+        XCTAssertEqual(customEngineKind, .other("local-custom:corp-agent"))
+        XCTAssertEqual(customEngineKind.rawValue, "local-custom:corp-agent")
+    }
+
+    func testDecodesEnginesFullViewPreflightPresetsHealthAndStrictWirePayloads() throws {
+        // 1. GET /api/v1/cockpit/engines
+        let enginesJSON = """
+        {
+          "engines": [
+            {
+              "engine": "claude-code",
+              "displayName": "Claude Code",
+              "shortName": "Claude",
+              "iconKey": "claude",
+              "protocol": "claude-stream",
+              "sortOrder": 1,
+              "safetyTier": "L1-sandbox",
+              "enabled": true,
+              "installed": true,
+              "status": {
+                "routeKind": "official",
+                "routeLabel": "Anthropic OAuth",
+                "quotaState": "available",
+                "quota": {
+                  "windows": [
+                    { "label": "5H", "windowMinutes": 300, "usedPercent": 24.5, "resetsAt": "2026-12-11T15:00:00Z" }
+                  ]
+                },
+                "modelCount": 4
+              },
+              "capabilities": { "accountPool": "full-isolated" },
+              "accounts": [
+                { "id": "acc_c1", "label": "Work", "kind": "oauth", "status": "ready", "isDefault": true, "accountLabel": "dev@corp.com" }
+              ]
+            },
+            {
+              "engine": "dsh",
+              "displayName": "Doubao Shell",
+              "shortName": "DSH",
+              "iconKey": "dsh",
+              "protocol": "acp",
+              "sortOrder": 10,
+              "safetyTier": "L2-host-gate",
+              "enabled": true,
+              "installed": true,
+              "status": {
+                "routeKind": "api-key",
+                "routeLabel": "Env Profile",
+                "quotaState": "unsupported",
+                "modelCount": 2
+              },
+              "capabilities": { "accountPool": "env-profiles" },
+              "accounts": [
+                { "id": "dsh_p1", "label": "字节内网", "kind": "env_profile", "status": "ready", "isDefault": true },
+                { "id": "dsh_future", "label": "Vault", "kind": "future_vault", "status": "future_state", "isDefault": false }
+              ]
+            }
+          ]
+        }
+        """
+        let enginesResp = try JSONDecoder().decode(CockpitEnginesResponse.self, from: Data(enginesJSON.utf8))
+        XCTAssertEqual(enginesResp.engines.count, 2)
+        XCTAssertEqual(enginesResp.engines[0].status?.quota?.windows.first?.usedPercent, 24.5)
+        XCTAssertEqual(enginesResp.engines[1].accounts[0].kind, .envProfile)
+        XCTAssertEqual(enginesResp.engines[1].accounts[1].kind, .other("future_vault"))
+        XCTAssertEqual(enginesResp.engines[1].accounts[1].status, .other("future_state"))
+
+        // 2. GET /api/v1/health (new dynamicEngines vs legacy omitted)
+        let newHealth = try JSONDecoder().decode(
+            HealthResponse.self,
+            from: Data(#"{"ok":true,"protocolVersion":1,"capabilities":{"collaborationV2":true,"dynamicEngines":true,"mcpCollaboration":true}}"#.utf8)
+        )
+        XCTAssertEqual(newHealth.capabilities?.dynamicEngines, true)
+        XCTAssertEqual(newHealth.capabilities?.mcpCollaboration, true)
+
+        let legacyHealth = try JSONDecoder().decode(
+            HealthResponse.self,
+            from: Data(#"{"ok":true,"protocolVersion":1}"#.utf8)
+        )
+        XCTAssertNil(legacyHealth.capabilities)
+
+        // 3. GET /api/v1/stages/:stageId/handoff-preflight (exact Core `HandoffPreflightResult`, no `severity` field)
+        let preflightJSON = """
+        {
+          "mode": "inplace",
+          "sourceEngine": "claude-code",
+          "targetEngine": "omp",
+          "nativeResumeAvailable": false,
+          "forceFreshBriefing": true,
+          "degradations": [
+            { "code": "native_resume_unavailable", "message": "OMP 不支持原生会话续接，将自动带 16K 分层摘要原地接力" },
+            { "code": "safety_tier_snapshot_only", "message": "OMP 仅提供 L3 Git 快照审计（无宿主工具审批）" }
+          ],
+          "noticeText": "OMP 不支持原生会话续接，将自动带 16K 分层摘要原地接力；OMP 仅提供 L3 Git 快照审计（无宿主工具审批）"
+        }
+        """
+        let preflight = try JSONDecoder().decode(HandoffPreflightResponse.self, from: Data(preflightJSON.utf8))
+        XCTAssertEqual(preflight.sourceEngine, "claude-code")
+        XCTAssertEqual(preflight.targetEngine, "omp")
+        XCTAssertFalse(preflight.nativeResumeAvailable)
+        XCTAssertTrue(preflight.forceFreshBriefing)
+        XCTAssertEqual(preflight.degradations.count, 2)
+        XCTAssertEqual(preflight.degradations[0].code, "native_resume_unavailable")
+        XCTAssertEqual(preflight.noticeText, "OMP 不支持原生会话续接，将自动带 16K 分层摘要原地接力；OMP 仅提供 L3 Git 快照审计（无宿主工具审批）")
+
+        // 4. AgentSwitchResponse with degradations
+        let switchResp = try JSONDecoder().decode(
+            AgentSwitchResponse.self,
+            from: Data(#"{"accepted":true,"pending":false,"degradations":["图片附件改以本地路径注入"]}"#.utf8)
+        )
+        XCTAssertEqual(switchResp.degradations, ["图片附件改以本地路径注入"])
+
+        // 5. GET /api/v1/cockpit/collaboration-presets
+        let presetsJSON = """
+        {
+          "presets": [
+            {
+              "id": "builtin-dual-sota",
+              "name": "双 SOTA 复核",
+              "description": "Claude + Codex 交叉验证",
+              "builtin": true,
+              "strategy": "dual_review",
+              "defaultScope": "session",
+              "slots": [
+                { "engine": "claude-code", "focus": "architecture" },
+                { "engine": "codex", "focus": "edge-cases" }
+              ]
+            },
+            {
+              "id": "builtin-cn-fast",
+              "name": "国产高速复核",
+              "builtin": true,
+              "strategy": "verify",
+              "defaultScope": "turn",
+              "slots": [
+                { "engine": "dsh" },
+                { "engine": "kimi" }
+              ]
+            }
+          ]
+        }
+        """
+        let presets = try JSONDecoder().decode(CollaborationPresetsResponse.self, from: Data(presetsJSON.utf8))
+        XCTAssertEqual(presets.presets.count, 2)
+        XCTAssertEqual(presets.presets[0].strategy, .dualReview)
+        XCTAssertEqual(presets.presets[1].slots.map(\.engine), ["dsh", "kimi"])
+
+        // 6. Wire-format strict body assertions
+        // 6a. Approval decision encodes `answers` as `Record<string, string[]>`
+        let approvalData = try JSONEncoder().encode(
+            URLSessionAPIClient.ApprovalDecisionRequestBody(
+                decision: "allow",
+                answers: ["value": "staging"]
+            )
+        )
+        let approvalObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: approvalData) as? [String: Any])
+        XCTAssertEqual(Set(approvalObj.keys), Set(["decision", "answers"]))
+        let answersMap = try XCTUnwrap(approvalObj["answers"] as? [String: [String]])
+        XCTAssertEqual(answersMap["value"], ["staging"])
+
+        // 6b. Switch account encodes `accountId` + `pinToSession`
+        let accountData = try JSONEncoder().encode(
+            URLSessionAPIClient.SwitchAccountRequestBody(accountId: "dsh_env_prod", pinToSession: true)
+        )
+        let accountObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: accountData) as? [String: Any])
+        XCTAssertEqual(accountObj["accountId"] as? String, "dsh_env_prod")
+        XCTAssertEqual(accountObj["pinToSession"] as? Bool, true)
+
+        // 6c. Delegation dispatch encodes `preset` (omits for `.auto`)
+        let dispatchData = try JSONEncoder().encode(URLSessionAPIClient.DelegationDispatchBody(strategy: .dualReview))
+        let dispatchObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: dispatchData) as? [String: Any])
+        XCTAssertEqual(Set(dispatchObj.keys), Set(["preset"]))
+        XCTAssertEqual(dispatchObj["preset"] as? String, "dual_review")
+
+        let autoDispatchData = try JSONEncoder().encode(URLSessionAPIClient.DelegationDispatchBody(strategy: .auto))
+        let autoDispatchObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: autoDispatchData) as? [String: Any])
+        XCTAssertTrue(autoDispatchObj.isEmpty)
+
+        // 6d. Collaboration patch with strategyScope & reviewers
+        let presetPatchData = try JSONEncoder().encode(
+            URLSessionAPIClient.CollaborationPatchBody(
+                enabled: true,
+                strategy: .dualReview,
+                strategyScope: "session",
+                reviewers: [CollaborationReviewerSpec(agentId: "local-dsh", focus: "security")]
+            )
+        )
+        let presetPatchObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: presetPatchData) as? [String: Any])
+        XCTAssertEqual(Set(presetPatchObj.keys), Set(["enabled", "strategy", "strategyScope", "reviewers"]))
+
+        // 6e. Slash catalog lookup & fallback for dsh/omp/custom:* does not leak agy-only commands
+        let multiSlash = try JSONDecoder().decode(
+            SlashCatalogResponse.self,
+            from: Data(#"{"engines":{"dsh":[{"name":"/review","description":"Code review"}]}}"#.utf8)
+        )
+        XCTAssertEqual(multiSlash.commands(forAgentId: "local-dsh", engine: "dsh").map(\.name), ["review"])
+        let ompFallback = SlashCatalogResponse.fallbackCommands(forAgentId: "local-omp", engine: "omp")
+        XCTAssertFalse(ompFallback.map(\.name).contains("grill-me"))
+        XCTAssertTrue(ompFallback.map(\.name).contains("plan"))
+    }
+
+    // MARK: - Collaboration 3.0 Protocol Compatibility & Strict Wire Encoding (§3.2, §4.1, §5.2, §7.2)
+
+    func testDecodesCollaborationV3HealthSessionDetailRoutesAndTolerantEnums() throws {
+        // 1. Health capabilities.collaborationV3
+        let healthV3 = try JSONDecoder().decode(
+            HealthResponse.self,
+            from: Data(#"{"ok":true,"protocolVersion":1,"capabilities":{"mobilePairing":true,"keepAwake":true,"pushRelay":true,"collaborationV2":true,"collaborationV3":true}}"#.utf8)
+        )
+        XCTAssertEqual(healthV3.capabilities?.collaborationV3, true)
+        XCTAssertEqual(healthV3.capabilities?.supportsCollaborationV3, true)
+
+        let healthLegacy = try JSONDecoder().decode(
+            HealthResponse.self,
+            from: Data(#"{"ok":true,"protocolVersion":1,"capabilities":{"mobilePairing":true,"keepAwake":true,"pushRelay":true}}"#.utf8)
+        )
+        XCTAssertNil(healthLegacy.capabilities?.collaborationV3)
+        XCTAssertEqual(healthLegacy.capabilities?.supportsCollaborationV3, false)
+
+        // 2. SessionFaultKind tolerant decoding & client_not_allowed truth (never credential expired)
+        let faults = try JSONDecoder().decode(
+            [SessionFaultKind].self,
+            from: Data(#"["client_not_allowed","forbidden","model_unavailable","auth","future_fault_x"]"#.utf8)
+        )
+        XCTAssertEqual(faults, [.clientNotAllowed, .forbidden, .modelUnavailable, .auth, .other("future_fault_x")])
+        XCTAssertFalse(SessionFaultKind.clientNotAllowed.isCredentialFailure)
+        XCTAssertFalse(SessionFaultKind.forbidden.isCredentialFailure)
+        XCTAssertTrue(SessionFaultKind.auth.isCredentialFailure)
+        XCTAssertEqual(SessionFaultKind.clientNotAllowed.displayTitle(language: .zhHans), "403 · 渠道拒绝客户端")
+        XCTAssertFalse(SessionFaultKind.clientNotAllowed.displayTitle(language: .zhHans).contains("认证"))
+        XCTAssertFalse(SessionFaultKind.clientNotAllowed.displayTitle(language: .zhHans).contains("凭据"))
+
+        // 3. Full V3 SessionCollaborationState inside nested Mac Core session
+        let sessionJSON = """
+        {
+          "workItem": { "id": "wi_v3", "title": "V3 Collab", "projectId": "proj_1" },
+          "stage": { "id": "st_v3", "workItemId": "wi_v3", "agentId": "local-claude", "attempts": 1, "status": "claimed" },
+          "session": {
+            "stageId": "st_v3",
+            "attempt": 1,
+            "state": "review",
+            "canAccept": false,
+            "fault": {
+              "kind": "client_not_allowed",
+              "summary": "上游中转站拒绝当前 CLI 客户端",
+              "at": "2026-12-13T10:00:00Z",
+              "recoverable": true,
+              "recoveryMode": "restart"
+            },
+            "collaboration": {
+              "deliveryGap": "仍有 1 项双引擎复核结论待处理，暂不可验收",
+              "policy": {
+                "version": 3,
+                "revision": 4,
+                "enabled": true,
+                "processEnabled": true,
+                "strategy": "dual_review",
+                "strategyScope": "turn",
+                "confirmation": "model",
+                "confirmModels": ["claude-opus-4-6"],
+                "relayLimit": 2,
+                "maxRecoveries": 3,
+                "allowedAgentIds": [],
+                "excludedAgentIds": ["local-omp"],
+                "maxDelegationsPerChain": 6,
+                "maxParallelReadonly": 3,
+                "maxDepth": 1,
+                "longRunRemindMinutes": 30
+              },
+              "activeChainId": "ch_1",
+              "activeChainUsed": 2,
+              "activeChainLimit": 6,
+              "activeChainSummary": {
+                "chainId": "ch_1",
+                "used": 2,
+                "limit": 6,
+                "startedCount": 3,
+                "usage": {
+                  "inputTokens": 12400,
+                  "outputTokens": 3100,
+                  "measuredAttempts": 2,
+                  "unknownAttempts": 1
+                }
+              },
+              "waitingForDelegations": true,
+              "autoResumePaused": false,
+              "blockedReason": "loop_detected",
+              "blockedDetail": "连续两次相似失败，已暂停自动推进",
+              "pendingApprovals": [
+                {
+                  "delegationId": "del_v3_1",
+                  "childStageId": "st_child_1",
+                  "childWorkItemId": "wi_child_1",
+                  "childAttempt": 1,
+                  "targetAgentId": "local-codex",
+                  "targetEngine": "codex",
+                  "title": "安全边界复核",
+                  "approvalId": "start_del_v3_1",
+                  "tool": "delegation_start",
+                  "kind": "delegation_start",
+                  "detail": "确认使用指定模型启动复核",
+                  "createdAt": "2026-12-13T10:01:00Z"
+                }
+              ],
+              "delegations": [
+                {
+                  "id": "del_v3_1",
+                  "childWorkItemId": "wi_child_1",
+                  "childStageId": "st_child_1",
+                  "chainId": "ch_1",
+                  "targetAgentId": "local-codex",
+                  "targetEngine": "codex",
+                  "targetModel": "gpt-5.3-codex",
+                  "targetEffort": "high",
+                  "mode": "readonly",
+                  "title": "安全边界复核",
+                  "instruction": "检查权限绕过风险",
+                  "status": "stop_unconfirmed",
+                  "startApprovalStatus": "pending",
+                  "deliveredToParent": false,
+                  "readonlyVerification": "clean",
+                  "faultKind": "client_not_allowed",
+                  "execution": {
+                    "stageAttempt": 1,
+                    "inputSeq": 2,
+                    "requestedModel": "gpt-5.3-codex",
+                    "requestedEffort": "high",
+                    "reportedModel": "gpt-5.3-codex-mini",
+                    "accountLabel": "工作账号",
+                    "routeLabel": "官方直连",
+                    "inputTokens": 4200,
+                    "outputTokens": 900,
+                    "durationMs": 14500
+                  },
+                  "task": {
+                    "revision": 5,
+                    "runNo": 2,
+                    "attemptNo": 3,
+                    "recoveries": 2,
+                    "policyRevision": 4,
+                    "owner": "user",
+                    "origin": "review",
+                    "intent": "交叉复核关键鉴权逻辑",
+                    "expected": "列出所有安全隐患与验证方法",
+                    "slot": "review-1",
+                    "minProtection": 2,
+                    "relayStopped": false,
+                    "hold": "渠道 403 拒绝，请改派其他组合",
+                    "startedCount": 3,
+                    "lastAction": "自动接力切换渠道",
+                    "lastFault": "client_not_allowed",
+                    "locks": { "agentId": "local-codex" },
+                    "route": {
+                      "id": "r_codex_1",
+                      "agentId": "local-codex",
+                      "name": "Codex",
+                      "engine": "codex",
+                      "tier": 1,
+                      "model": "gpt-5.3-codex",
+                      "effort": "high",
+                      "accountLabel": "工作账号",
+                      "routeLabel": "官方直连",
+                      "channel": "official"
+                    },
+                    "findings": [
+                      { "decision": "adopted", "evidence": "auth.ts:42", "reason": "补齐校验", "verification": "swift test pass" }
+                    ],
+                    "supplements": [
+                      { "id": "sup_1", "text": "重点看 token 刷新路径", "at": "2026-12-13T10:02:00Z" }
+                    ]
+                  },
+                  "createdAt": "2026-12-13T10:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+        """
+        let session = try JSONDecoder().decode(CockpitSession.self, from: Data(sessionJSON.utf8))
+        XCTAssertEqual(session.fault?.kind, .clientNotAllowed)
+        let collab = try XCTUnwrap(session.collaboration)
+        XCTAssertEqual(collab.deliveryGap, "仍有 1 项双引擎复核结论待处理，暂不可验收")
+        XCTAssertTrue(collab.policy.isV3)
+        XCTAssertEqual(collab.policy.revision, 4)
+        XCTAssertEqual(collab.policy.processEnabled, true)
+        XCTAssertEqual(collab.policy.confirmation, .model)
+        XCTAssertEqual(collab.policy.relayLimit, 2)
+        XCTAssertEqual(collab.policy.maxRecoveries, 3)
+        XCTAssertEqual(collab.policy.allowedAgentIds, [])
+        XCTAssertEqual(collab.blockedReason, "loop_detected")
+        XCTAssertEqual(collab.activeChainSummary?.startedCount, 3)
+        XCTAssertEqual(collab.activeChainSummary?.usage.unknownAttempts, 1)
+
+        let pending = try XCTUnwrap(collab.pendingApprovals.first)
+        XCTAssertEqual(pending.kind, "delegation_start")
+        XCTAssertTrue(pending.isStartApproval)
+
+        let del = try XCTUnwrap(collab.delegations.first)
+        XCTAssertTrue(del.isV3)
+        XCTAssertTrue(del.isActive)
+        XCTAssertEqual(del.status, "stop_unconfirmed")
+        XCTAssertEqual(del.faultKind, .clientNotAllowed)
+        XCTAssertEqual(del.execution?.reportedModel, "gpt-5.3-codex-mini")
+        XCTAssertEqual(del.execution?.inputTokens, 4200)
+        XCTAssertEqual(del.execution?.durationMs, 14500)
+        XCTAssertEqual(del.task?.revision, 5)
+        XCTAssertEqual(del.task?.runNo, 2)
+        XCTAssertEqual(del.task?.attemptNo, 3)
+        XCTAssertEqual(del.task?.owner, "user")
+        XCTAssertEqual(del.task?.findings?.count, 1)
+        XCTAssertEqual(del.task?.isHandled, true)
+        XCTAssertEqual(del.task?.supplements?.count, 1)
+
+        // 4. DelegationDetailResponse (sibling workItem + stage + session + attempts + controls + chainSummary)
+        let detailJSON = """
+        {
+          "delegation": {
+            "id": "del_v3_1",
+            "childStageId": "st_child_1",
+            "targetAgentId": "local-codex",
+            "targetEngine": "codex",
+            "mode": "readonly",
+            "title": "安全边界复核",
+            "status": "completed",
+            "deliveredToParent": false,
+            "conclusion": "未发现越权漏洞。",
+            "task": { "revision": 6, "runNo": 2, "attemptNo": 3, "recoveries": 1, "owner": "user", "origin": "review", "minProtection": 2, "startedCount": 2 }
+          },
+          "workItem": { "id": "wi_child_1", "title": "安全边界复核", "projectId": "proj_1" },
+          "stage": { "id": "st_child_1", "workItemId": "wi_child_1", "agentId": "local-codex", "attempts": 3 },
+          "session": {
+            "stageId": "st_child_1",
+            "attempt": 3,
+            "state": "review",
+            "rounds": [
+              { "number": 1, "inputs": [{ "seq": 1, "text": "开始检查" }], "conclusion": "未发现越权漏洞。" }
+            ]
+          },
+          "attempts": [
+            { "id": "del_v3_1", "title": "安全边界复核", "status": "failed", "faultKind": "client_not_allowed", "task": { "revision": 2, "runNo": 1, "attemptNo": 1, "recoveries": 0, "owner": "agent", "origin": "review", "minProtection": 2, "startedCount": 1 } },
+            { "id": "del_v3_1", "title": "安全边界复核", "status": "completed", "task": { "revision": 6, "runNo": 2, "attemptNo": 3, "recoveries": 1, "owner": "user", "origin": "review", "minProtection": 2, "startedCount": 2 } }
+          ],
+          "controls": [
+            {
+              "actor": "mobile:ios-1",
+              "at": "2026-12-13T10:05:00Z",
+              "command": { "requestId": "req_1", "revision": 5, "runNo": 2, "attemptNo": 3, "action": "takeover" }
+            }
+          ],
+          "chainSummary": {
+            "chainId": "ch_1",
+            "used": 1,
+            "limit": 6,
+            "startedCount": 2,
+            "usage": { "measuredAttempts": 0, "unknownAttempts": 2 }
+          }
+        }
+        """
+        let detail = try JSONDecoder().decode(DelegationDetailResponse.self, from: Data(detailJSON.utf8))
+        XCTAssertEqual(detail.delegation.id, "del_v3_1")
+        XCTAssertEqual(detail.childSession?.attempts, 3)
+        XCTAssertEqual(detail.childSession?.turns.count, 1)
+        XCTAssertEqual(detail.attempts.count, 2)
+        XCTAssertEqual(detail.controls.first?.actor, "mobile:ios-1")
+        XCTAssertEqual(detail.controls.first?.command.action, .takeover)
+        XCTAssertEqual(detail.chainSummary?.usage.unknownAttempts, 2)
+
+        // 5. Read-only CollaborationRoutesResponse
+        let routesJSON = """
+        {
+          "routes": [
+            {
+              "id": "r_1",
+              "agentId": "local-codex",
+              "name": "Codex",
+              "engine": "codex",
+              "tier": 1,
+              "model": "gpt-5.3-codex",
+              "effort": "high",
+              "accountId": "acc_1",
+              "accountLabel": "主账号",
+              "routeLabel": "官方直连",
+              "channel": "official"
+            },
+            {
+              "id": "r_2",
+              "agentId": "local-omp",
+              "name": "OMP",
+              "engine": "omp",
+              "tier": 3,
+              "model": "default",
+              "accountLabel": "本机默认",
+              "routeLabel": "中转网关",
+              "channel": "relay",
+              "unavailable": "冷却中"
+            }
+          ]
+        }
+        """
+        let routesResp = try JSONDecoder().decode(CollaborationRoutesResponse.self, from: Data(routesJSON.utf8))
+        XCTAssertEqual(routesResp.routes.count, 2)
+        XCTAssertTrue(routesResp.routes[0].isAvailable)
+        XCTAssertFalse(routesResp.routes[1].isAvailable)
+        XCTAssertEqual(routesResp.routes[0].tier, 1)
+    }
+
+    func testCollaborationV3StrictWireEncoding() throws {
+        // 1. TaskCommand strict encoding (omits nil optional keys)
+        let approveCmd = TaskCommand(requestId: "req-approve-1", revision: 3, runNo: 1, attemptNo: 2, action: .approve)
+        let approveObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(approveCmd)) as? [String: Any])
+        XCTAssertEqual(Set(approveObj.keys), Set(["requestId", "revision", "runNo", "attemptNo", "action"]))
+        XCTAssertEqual(approveObj["action"] as? String, "approve")
+
+        let reassignCmd = TaskCommand(requestId: "req-reassign-1", revision: 4, runNo: 1, attemptNo: 2, action: .reassign, routeId: "r_codex_2")
+        let reassignObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(reassignCmd)) as? [String: Any])
+        XCTAssertEqual(Set(reassignObj.keys), Set(["requestId", "revision", "runNo", "attemptNo", "action", "routeId"]))
+        XCTAssertEqual(reassignObj["routeId"] as? String, "r_codex_2")
+
+        let waiveCmd = TaskCommand(requestId: "req-waive-1", revision: 5, runNo: 1, attemptNo: 2, action: .waive, reason: "人工已验证通过")
+        let waiveObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(waiveCmd)) as? [String: Any])
+        XCTAssertEqual(Set(waiveObj.keys), Set(["requestId", "revision", "runNo", "attemptNo", "action", "reason"]))
+
+        // 2. Versioned child stage input carries BOTH clientMessageId and delegation version vector
+        let inputBody = URLSessionAPIClient.StageInputRequestBody(
+            body: "请顺便核对超时配置",
+            clientMessageId: "msg-uuid-123",
+            delegation: StageInputDelegationVersion(revision: 5, runNo: 2, attemptNo: 3)
+        )
+        let inputObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(inputBody)) as? [String: Any])
+        XCTAssertEqual(Set(inputObj.keys), Set(["body", "clientMessageId", "delegation"]))
+        let delVer = try XCTUnwrap(inputObj["delegation"] as? [String: Int])
+        XCTAssertEqual(delVer, ["revision": 5, "runNo": 2, "attemptNo": 3])
+
+        // 3. V3 Collaboration PATCH carries version: 3 + revision + decoupled processEnabled & review settings
+        let v3Patch = URLSessionAPIClient.CollaborationPatchBody(
+            version: 3,
+            revision: 7,
+            processEnabled: false,
+            enabled: true,
+            strategy: .verify,
+            strategyScope: "turn",
+            confirmation: .next,
+            relayLimit: -1,
+            maxRecoveries: 3
+        )
+        let v3PatchObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(v3Patch)) as? [String: Any])
+        XCTAssertEqual(v3PatchObj["version"] as? Int, 3)
+        XCTAssertEqual(v3PatchObj["revision"] as? Int, 7)
+        XCTAssertEqual(v3PatchObj["processEnabled"] as? Bool, false)
+        XCTAssertEqual(v3PatchObj["enabled"] as? Bool, true)
+        XCTAssertEqual(v3PatchObj["strategy"] as? String, "verify")
+        XCTAssertEqual(v3PatchObj["strategyScope"] as? String, "turn")
+        XCTAssertEqual(v3PatchObj["confirmation"] as? String, "next")
+        XCTAssertEqual(v3PatchObj["relayLimit"] as? Int, -1)
+        XCTAssertEqual(v3PatchObj["maxRecoveries"] as? Int, 3)
+        XCTAssertNil(v3PatchObj["reviewers"])
+    }
 }
