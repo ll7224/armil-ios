@@ -13,6 +13,7 @@ public struct FocusStackQueueView: View {
     @Namespace private var modeToggleNamespace
 
     @State private var dragOffsetX: CGFloat = 0
+    @State private var inspectedDelegation: InspectedDelegationTarget?
 
     public init() {}
 
@@ -56,6 +57,10 @@ public struct FocusStackQueueView: View {
             }
             .sheet(isPresented: $state.showHostStatusSheet) {
                 HostStatusView()
+                    .environment(appState)
+            }
+            .sheet(item: $inspectedDelegation) { target in
+                DelegationInspectorSheet(workItemId: target.workItemId, delegationId: target.delegationId)
                     .environment(appState)
             }
         }
@@ -374,6 +379,19 @@ public struct FocusStackQueueView: View {
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .strokeBorder(ArmilColors.border, lineWidth: 1)
                             )
+                    case .delegationAttention(let attention):
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(attention.headline(language: appState.language))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(attention.isUrgentStop ? ArmilColors.stop : ArmilColors.textPrimary)
+                                .lineLimit(2)
+                            if let detail = attention.detailText(language: appState.language), !detail.isEmpty {
+                                Text(detail)
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
                     case .question(let q):
                         if let prompt = q.questions.first?.prompt {
                             Text(prompt)
@@ -421,6 +439,35 @@ public struct FocusStackQueueView: View {
                             )
                     }
                     .buttonStyle(.plain)
+
+                case .delegationAttention(let attention):
+                    Spacer()
+                    if let delegationId = attention.delegationId {
+                        Button {
+                            inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: delegationId)
+                        } label: {
+                            Text(appState.t("透视与干预 ›", "Inspect ›"))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(attention.isUrgentStop ? ArmilColors.stop : ArmilColors.accent)
+                                .padding(.horizontal, ArmilSpacing.sm)
+                                .frame(minHeight: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                        .fill(attention.isUrgentStop ? ArmilColors.stopSoft : ArmilColors.accentSoft)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            appState.openChat(workItemId: session.workItemId)
+                        } label: {
+                            Text(appState.t("进入处理 ›", "Open Chat ›"))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(attention.isUrgentStop ? ArmilColors.stop : ArmilColors.accent)
+                                .frame(minHeight: 34)
+                        }
+                        .buttonStyle(.plain)
+                    }
 
                 case .question:
                     Spacer()
@@ -496,8 +543,15 @@ public struct FocusStackQueueView: View {
         switch kind {
         case .approval:
             ArmilTag(appState.t("待审批", "Approval"), tone: .stop)
-        case .delegationApproval:
-            ArmilTag(appState.t("协作审批", "Subtask Approval"), tone: .stop)
+        case .delegationApproval(let childApproval):
+            ArmilTag(
+                childApproval.isStartApproval
+                    ? appState.t("委派待确认", "Confirm Start")
+                    : appState.t("协作审批", "Subtask Approval"),
+                tone: .stop
+            )
+        case .delegationAttention(let attention):
+            ArmilTag(attention.badgeTitle(language: appState.language), tone: attention.isUrgentStop ? .stop : .accent)
         case .question, .waitingReply:
             ArmilTag(appState.t("待回答", "Question"), tone: .neutral)
         case .review:
@@ -769,33 +823,72 @@ public struct FocusStackQueueView: View {
                 }
             )
         case .delegationApproval(let childApproval):
-            let childMeta = [
-                appState.t("协作子任务", "Subtask"),
-                childApproval.delegationTitle,
-                childApproval.agentId,
-                childApproval.toolName
-            ]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-            .joined(separator: " · ")
+            if let childQuestion = childApproval.asPendingQuestion {
+                QuestionCard(
+                    session: session,
+                    question: childQuestion,
+                    isDisabled: appState.isMutatingDisabled,
+                    compactInline: false,
+                    onSubmit: { answers in
+                        Task {
+                            await appState.submitDelegationQuestionAnswers(
+                                session: session,
+                                approval: childApproval,
+                                answers: answers
+                            )
+                        }
+                    },
+                    onSkip: {
+                        Task {
+                            await appState.skipDelegationQuestion(
+                                session: session,
+                                approval: childApproval
+                            )
+                        }
+                    },
+                    onOpenChat: {
+                        appState.openChat(workItemId: session.workItemId)
+                    }
+                )
+            } else {
+                let childAgentName = childApproval.agentId.map { appState.agentDescriptor(for: $0)?.preferredDisplayName ?? $0 }
+                let childMeta = [
+                    appState.t("协作子任务", "Subtask"),
+                    childApproval.delegationTitle,
+                    childAgentName,
+                    childApproval.toolName
+                ]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
 
-            ApprovalCard(
-                session: session,
-                approval: childApproval.asPendingApproval,
-                tagLabel: appState.t("协作审批", "Subtask Approval"),
-                contextSubtitle: childMeta,
-                isDisabled: appState.isMutatingDisabled,
-                isBusy: appState.isSessionBusy(session.workItemId),
-                onApprove: {
-                    Task { await appState.approveDelegationTool(session: session, approval: childApproval) }
-                },
-                onDeny: { reason in
-                    Task { await appState.denyDelegationTool(session: session, approval: childApproval, reason: reason) }
-                },
-                onOpenChat: {
-                    appState.openChat(workItemId: session.workItemId)
-                }
-            )
+                ApprovalCard(
+                    session: session,
+                    approval: childApproval.asPendingApproval,
+                    tagLabel: childApproval.isStartApproval
+                        ? appState.t("委派待确认", "Confirm Delegation")
+                        : appState.t("协作审批", "Subtask Approval"),
+                    contextSubtitle: childMeta,
+                    isDisabled: appState.isMutatingDisabled,
+                    isBusy: appState.isSessionBusy(session.workItemId),
+                    onApprove: {
+                        Task { await appState.approveDelegationTool(session: session, approval: childApproval) }
+                    },
+                    onDeny: { reason in
+                        Task { await appState.denyDelegationTool(session: session, approval: childApproval, reason: reason) }
+                    },
+                    onOpenChat: {
+                        if let delId = childApproval.delegationId,
+                           session.collaboration?.delegations.contains(where: { $0.id == delId && $0.isV3 }) == true {
+                            inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: delId)
+                        } else {
+                            appState.openChat(workItemId: session.workItemId)
+                        }
+                    }
+                )
+            }
+        case .delegationAttention(let attention):
+            delegationAttentionFocusCard(session: session, attention: attention)
         case .question(let question):
             QuestionCard(
                 session: session,
@@ -848,6 +941,167 @@ public struct FocusStackQueueView: View {
     private func cycleQueue(delta: Int, count: Int) {
         guard count > 0 else { return }
         appState.activeQueueIndex = (appState.activeQueueIndex + delta + count) % count
+    }
+
+    private func delegationAttentionFocusCard(
+        session: CockpitSession,
+        attention: CollaborationV3Attention
+    ) -> some View {
+        let matchedDelegation = attention.delegationId.flatMap { delId in
+            session.collaboration?.delegations.first(where: { $0.id == delId })
+        }
+        let timeLabel = ArmilDateFormatting.shortLabel(from: session.updatedAt, language: appState.language)
+
+        return VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+            HStack(spacing: ArmilSpacing.xs) {
+                ArmilTag(attention.badgeTitle(language: appState.language), tone: attention.isUrgentStop ? .stop : .accent)
+                ArmilTag(session.callsign, tone: .neutral)
+                Spacer()
+                if let timeLabel {
+                    Text(timeLabel)
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(session.title)
+                    .font(ArmilTypography.title)
+                    .foregroundStyle(ArmilColors.textPrimary)
+                    .lineLimit(2)
+                Text([session.projectName, session.model].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(ArmilTypography.body)
+                    .foregroundStyle(ArmilColors.textSecondary)
+                    .lineLimit(1)
+            }
+
+            VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                Text(attention.headline(language: appState.language))
+                    .font(ArmilTypography.bodyLgMedium)
+                    .foregroundStyle(attention.isUrgentStop ? ArmilColors.stop : ArmilColors.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let detail = attention.detailText(language: appState.language), !detail.isEmpty {
+                    Text(detail)
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let d = matchedDelegation {
+                    Divider().overlay(ArmilColors.border)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let fault = d.faultKind ?? d.task?.lastFault {
+                            ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
+                        }
+                        Text(CollaborationV3Formatter.modelSummary(for: d, language: appState.language))
+                            .font(ArmilTypography.code)
+                            .foregroundStyle(ArmilColors.textPrimary)
+                        Text(CollaborationV3Formatter.routeSummary(for: d, language: appState.language))
+                            .font(ArmilTypography.body)
+                            .foregroundStyle(ArmilColors.textSecondary)
+                        Text(CollaborationV3Formatter.attemptUsageText(for: d, language: appState.language))
+                            .font(ArmilTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(ArmilColors.textSecondary)
+                    }
+                }
+
+                if let gap = session.collaboration?.deliveryGap, !gap.isEmpty {
+                    Text(gap)
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.stop)
+                        .padding(.top, 2)
+                }
+            }
+            .padding(ArmilSpacing.sm)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .fill(ArmilColors.canvas)
+            )
+
+            HStack(spacing: ArmilSpacing.xs) {
+                if case .delegationStart = attention, let d = matchedDelegation, d.isV3 {
+                    Button {
+                        Task { _ = await appState.controlDelegation(session: session, delegation: d, action: .deny) }
+                    } label: {
+                        Text(appState.t("拒绝", "Deny"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.stop)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.stopSoft)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.isMutatingDisabled)
+
+                    Button {
+                        Task { _ = await appState.controlDelegation(session: session, delegation: d, action: .approve) }
+                    } label: {
+                        Text(appState.t("批准本次", "Approve"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.isMutatingDisabled)
+                }
+
+                if let delegationId = attention.delegationId {
+                    Button {
+                        inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: delegationId)
+                    } label: {
+                        Text(appState.t("透视与干预", "Inspect & Intervene"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    appState.openChat(workItemId: session.workItemId)
+                } label: {
+                    Text(appState.t("主对话", "Chat"))
+                        .font(ArmilTypography.bodyLgMedium)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .padding(.horizontal, ArmilSpacing.md)
+                        .frame(minHeight: ArmilSpacing.minTouchTarget)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.canvas)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .strokeBorder(ArmilColors.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(ArmilSpacing.md)
+        .background(
+            RoundedRectangle(cornerRadius: ArmilRadius.focusSheet, style: .continuous)
+                .fill(ArmilColors.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ArmilRadius.focusSheet, style: .continuous)
+                .strokeBorder(attention.isUrgentStop ? ArmilColors.stop.opacity(0.45) : ArmilColors.border, lineWidth: 1)
+        )
     }
 }
 
@@ -1205,12 +1459,22 @@ public struct SessionsDrawerView: View {
                         .font(ArmilTypography.bodyLgMedium)
                         .foregroundStyle(ArmilColors.textPrimary)
                         .lineLimit(1)
-                    let meta = [session.agentId, session.model].filter { !$0.isEmpty }.joined(separator: " · ")
+                    let agentDesc = appState.agentDescriptor(for: session.agentId)
+                    let displayAgent = agentDesc?.preferredDisplayName ?? session.agentId
+                    let meta = [displayAgent, session.model].filter { !$0.isEmpty }.joined(separator: " · ")
                     if !meta.isEmpty {
-                        Text(meta)
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            AgentBrandIconView(
+                                agent: agentDesc,
+                                fallbackAgentId: session.agentId,
+                                size: 12,
+                                color: ArmilColors.textSecondary
+                            )
+                            Text(meta)
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Spacer()

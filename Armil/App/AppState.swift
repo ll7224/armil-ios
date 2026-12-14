@@ -29,6 +29,18 @@ public enum AgentSwitchOutcome: Equatable {
     case failed
 }
 
+public struct InspectedDelegationTarget: Identifiable, Equatable, Sendable {
+    public let workItemId: String
+    public let delegationId: String
+
+    public var id: String { "\(workItemId):\(delegationId)" }
+
+    public init(workItemId: String, delegationId: String) {
+        self.workItemId = workItemId
+        self.delegationId = delegationId
+    }
+}
+
 @Observable
 @MainActor
 public final class AppState {
@@ -52,6 +64,28 @@ public final class AppState {
     public var validatedEndpoint: ValidatedEndpoint?
     public var whoAmI: WhoAmIResponse?
     public var latencyMs: Int?
+    public var healthCapabilities: HealthCapabilities?
+    public var engineFullViews: [CockpitEngineFullView] = []
+    public var collaborationPresets: [CollaborationPreset] = []
+
+    /// Whether the connected Core supports open multi-agent dynamic engines (`GET /api/v1/health` capability or non-empty `engines[]`).
+    public var supportsDynamicEngines: Bool {
+        healthCapabilities?.dynamicEngines ?? !snapshot.engines.isEmpty
+    }
+
+    /// Whether the connected Core supports Collaboration 3.0 (`GET /api/v1/health` `capabilities.collaborationV3` or any V3 policy).
+    public var supportsCollaborationV3: Bool {
+        if let declared = healthCapabilities?.collaborationV3 {
+            return declared
+        }
+        return snapshot.sessions.contains(where: { $0.collaboration?.policy.isV3 == true })
+    }
+
+    // Collaboration 3.0 detail & route caches
+    public var inspectedDelegation: InspectedDelegationTarget?
+    public var delegationDetailsById: [String: DelegationDetailResponse] = [:]
+    public var collaborationRoutesByStageId: [String: [CollaborationRoute]] = [:]
+    public var busyDelegationIds: Set<String> = []
 
     // Cockpit Data (updating `snapshot` rebuilds O(1) derived indices once instead of re-sorting on every render)
     public var snapshot: CockpitSnapshot = CockpitSnapshot() {
@@ -64,6 +98,7 @@ public final class AppState {
     @ObservationIgnored private var cachedArchived: [CockpitSession] = []
     @ObservationIgnored private var cachedSessionsById: [String: CockpitSession] = [:]
     @ObservationIgnored private var cachedAgentsById: [String: AgentDescriptor] = [:]
+    @ObservationIgnored private var cachedEnginesByKey: [String: CockpitEngineStatus] = [:]
     public var slashCatalog: SlashCatalogResponse = SlashCatalogResponse()
     public var isLoadingSlashCatalog: Bool = false
     public var slashCatalogError: String?
@@ -267,6 +302,7 @@ public final class AppState {
         cachedArchived = SessionPolicy.archivedSessions(from: sessions)
         cachedSessionsById = Dictionary(sessions.map { ($0.workItemId, $0) }, uniquingKeysWith: { _, latest in latest })
         cachedAgentsById = Dictionary(snapshot.agents.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        cachedEnginesByKey = Dictionary(snapshot.engines.map { ($0.engine, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     public var actionableQueue: [CockpitSession] {
@@ -359,7 +395,7 @@ public final class AppState {
             let merged = SessionTurnMerger.mergeSummary(current, preservingRicher: cached)
             if merged.turns.count > current.turns.count || merged.turns != current.turns {
                 sessions[idx] = merged
-                snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, sessions: sessions)
+                snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, engines: snapshot.engines, sessions: sessions)
             }
         }
     }
@@ -372,6 +408,31 @@ public final class AppState {
     public func agentDescriptor(for agentId: String) -> AgentDescriptor? {
         _ = snapshot
         return cachedAgentsById[agentId]
+    }
+
+    public func engineStatus(for engineOrAgentId: String) -> CockpitEngineStatus? {
+        _ = snapshot
+        if let direct = cachedEnginesByKey[engineOrAgentId] {
+            return direct
+        }
+        if let agent = cachedAgentsById[engineOrAgentId] {
+            return cachedEnginesByKey[agent.resolvedEngine]
+        }
+        let stripped = engineOrAgentId.hasPrefix("local-") ? String(engineOrAgentId.dropFirst(6)) : engineOrAgentId
+        if let direct = cachedEnginesByKey[stripped] {
+            return direct
+        }
+        if stripped == "claude" {
+            return cachedEnginesByKey["claude-code"]
+        }
+        return nil
+    }
+
+    public func engineFullView(for engineOrAgentId: String) -> CockpitEngineFullView? {
+        let engineKey = agentDescriptor(for: engineOrAgentId)?.resolvedEngine
+            ?? (engineOrAgentId.hasPrefix("local-") ? String(engineOrAgentId.dropFirst(6)) : engineOrAgentId)
+        let normalized = engineKey == "claude" ? "claude-code" : engineKey
+        return engineFullViews.first(where: { $0.engine == normalized || $0.engine == engineKey })
     }
 
     public func currentDeviceName() -> String {
@@ -409,6 +470,13 @@ public final class AppState {
             credentials = nil
             validatedEndpoint = nil
             whoAmI = nil
+            healthCapabilities = nil
+            engineFullViews = []
+            collaborationPresets = []
+            inspectedDelegation = nil
+            delegationDetailsById = [:]
+            collaborationRoutesByStageId = [:]
+            busyDelegationIds = []
             lastConnectionError = nil
             diagnosticReport = nil
             rootRoute = .pairing(revocationBanner: nil)
@@ -428,11 +496,12 @@ public final class AppState {
             }
             coldLaunchState = .offline(reason: reason, hasCachedSnapshot: cachedSnapshot != nil)
 
-        case .authenticated(let stored, let identity, let freshSnapshot, let latency):
+        case .authenticated(let stored, let identity, let freshSnapshot, let latency, let capabilities):
             credentials = stored
             validatedEndpoint = try? EndpointValidator.validate(stored.endpointOrigin)
             whoAmI = identity
             latencyMs = latency
+            healthCapabilities = capabilities
             let usedCachedFallback = (cached != nil && freshSnapshot == cached)
             snapshot = freshSnapshot
             snapshotCache.save(freshSnapshot)
@@ -514,6 +583,9 @@ public final class AppState {
             throw error
         }
         let identity = try? await api.whoAmI(endpoint: endpoint, token: stored.token)
+        if let healthResult = try? await api.checkHealth(endpoint: endpoint) {
+            healthCapabilities = healthResult.response.capabilities
+        }
 
         let finalCreds = StoredCredentials(
             endpointOrigin: endpoint.origin,
@@ -703,6 +775,7 @@ public final class AppState {
             let mergedSnapshot = CockpitSnapshot(
                 projects: fresh.projects,
                 agents: fresh.agents,
+                engines: fresh.engines,
                 sessions: mergedSessions
             )
             snapshot = mergedSnapshot
@@ -778,11 +851,12 @@ public final class AppState {
     }
 
     public func slashCommands(for session: CockpitSession) -> (commands: [SlashCommandDescriptor], isFallback: Bool) {
-        let resolved = slashCatalog.commands(forAgentId: session.agentId)
+        let engine = agentDescriptor(for: session.agentId)?.resolvedEngine
+        let resolved = slashCatalog.commands(forAgentId: session.agentId, engine: engine)
         if !resolved.isEmpty {
             return (resolved, false)
         }
-        return (SlashCatalogResponse.fallbackCommands(forAgentId: session.agentId), true)
+        return (SlashCatalogResponse.fallbackCommands(forAgentId: session.agentId, engine: engine), true)
     }
 
     public func refreshSlashCatalog() async {
@@ -804,12 +878,43 @@ public final class AppState {
         }
     }
 
+    public func refreshEngines() async {
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
+        if let response = try? await api.fetchEngines(endpoint: endpoint, token: token), !response.engines.isEmpty {
+            engineFullViews = response.engines
+        }
+    }
+
+    public func refreshCollaborationPresets() async {
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
+        if let response = try? await api.fetchCollaborationPresets(endpoint: endpoint, token: token) {
+            collaborationPresets = response.presets
+        }
+    }
+
+    public func fetchHandoffPreflight(
+        session: CockpitSession,
+        targetAgentId: String,
+        mode: String = "inplace"
+    ) async -> HandoffPreflightResponse? {
+        guard let endpoint = validatedEndpoint, let token = credentials?.token, !isOffline else { return nil }
+        return try? await api.fetchHandoffPreflight(
+            endpoint: endpoint,
+            token: token,
+            stageId: session.stageId,
+            agentId: targetAgentId,
+            mode: mode
+        )
+    }
+
     public func refreshAuxiliaryMetadata() async {
         guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
         async let slashTask: Void = refreshSlashCatalog()
+        async let enginesTask: Void = refreshEngines()
+        async let presetsTask: Void = refreshCollaborationPresets()
         async let keepAwakeTask = try? api.fetchKeepAwake(endpoint: endpoint, token: token)
         async let pushTask = try? api.fetchPushRelay(endpoint: endpoint, token: token)
-        _ = await slashTask
+        _ = await (slashTask, enginesTask, presetsTask)
         if let keepAwake = await keepAwakeTask {
             keepAwakeStatus = keepAwake
         }
@@ -840,7 +945,7 @@ public final class AppState {
             collaborationPatch: (patch.hasCollaborationPatch, patch.collaboration),
             pendingSwitchPatch: (patch.hasPendingSwitchPatch, patch.pendingSwitch)
         )
-        snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, sessions: sessions)
+        snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, engines: snapshot.engines, sessions: sessions)
     }
 
     private func replaceSession(_ updated: CockpitSession, persistDetail: Bool = false) {
@@ -856,7 +961,7 @@ public final class AppState {
             sessionDetailCache.save(normalized)
             ArmilMarkdownParser.prewarm(turns: normalized.turns)
         }
-        snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, sessions: sessions)
+        snapshot = CockpitSnapshot(projects: snapshot.projects, agents: snapshot.agents, engines: snapshot.engines, sessions: sessions)
         snapshotCache.save(snapshot)
         clampQueueIndex()
         syncLocalAlertsAndBadge()
@@ -882,6 +987,13 @@ public final class AppState {
         credentials = nil
         validatedEndpoint = nil
         whoAmI = nil
+        healthCapabilities = nil
+        engineFullViews = []
+        collaborationPresets = []
+        inspectedDelegation = nil
+        delegationDetailsById = [:]
+        collaborationRoutesByStageId = [:]
+        busyDelegationIds = []
         selectedChatWorkItemId = nil
         selectedDiffWorkItemId = nil
         showSessionsDrawer = false
@@ -990,6 +1102,10 @@ public final class AppState {
     }
 
     public func approveDelegationTool(session: CockpitSession, approval: DelegationPendingApproval) async {
+        if approval.isStartApproval {
+            await resolveDelegationStartApproval(session: session, approval: approval, allow: true, reason: nil)
+            return
+        }
         guard !busyWorkItemIds.contains(session.workItemId) else { return }
         busyWorkItemIds.insert(session.workItemId)
         defer { busyWorkItemIds.remove(session.workItemId) }
@@ -1010,6 +1126,10 @@ public final class AppState {
     }
 
     public func denyDelegationTool(session: CockpitSession, approval: DelegationPendingApproval, reason: String?) async {
+        if approval.isStartApproval {
+            await resolveDelegationStartApproval(session: session, approval: approval, allow: false, reason: reason)
+            return
+        }
         guard !busyWorkItemIds.contains(session.workItemId) else { return }
         busyWorkItemIds.insert(session.workItemId)
         defer { busyWorkItemIds.remove(session.workItemId) }
@@ -1024,6 +1144,88 @@ public final class AppState {
                 attempt: approval.attempt,
                 decision: "deny",
                 message: (cleaned?.isEmpty == false) ? cleaned : nil,
+                answers: nil
+            )
+            await self.refreshSingleSession(workItemId: session.workItemId)
+        }
+    }
+
+    /// Routes `delegation_start` / `write_delegation` approvals strictly by protocol version:
+    /// V3 (`delegation.task != nil`) MUST use `POST /api/v1/delegations/:id/control` (approve/deny);
+    /// V2 (`delegation.task == nil`) falls back to legacy `POST /api/v1/delegations/:id/start-approval`.
+    private func resolveDelegationStartApproval(
+        session: CockpitSession,
+        approval: DelegationPendingApproval,
+        allow: Bool,
+        reason: String?
+    ) async {
+        let targetId = approval.delegationId ?? approval.approvalId
+        var delegation = session.collaboration?.delegations.first(where: { $0.id == targetId })
+            ?? delegationDetailsById[targetId]?.delegation
+        if delegation == nil {
+            delegation = (await refreshDelegationDetail(delegationId: targetId))?.delegation
+        }
+        if let delegation, delegation.task != nil {
+            _ = await controlDelegation(
+                session: session,
+                delegation: delegation,
+                action: allow ? .approve : .deny,
+                reason: reason
+            )
+            return
+        }
+        guard !busyWorkItemIds.contains(session.workItemId) else { return }
+        busyWorkItemIds.insert(session.workItemId)
+        defer { busyWorkItemIds.remove(session.workItemId) }
+        await performMutation { endpoint, token in
+            let response = try await self.api.resolveLegacyStartApproval(
+                endpoint: endpoint,
+                token: token,
+                delegationId: targetId,
+                allow: allow,
+                reason: reason
+            )
+            if let collab = response.collaboration {
+                self.replaceSession(session.updating(collaborationPatch: (true, collab)))
+            }
+            await self.refreshSingleSession(workItemId: session.workItemId)
+        }
+    }
+
+    public func submitDelegationQuestionAnswers(session: CockpitSession, approval: DelegationPendingApproval, answers: [String: String]) async {
+        guard !busyWorkItemIds.contains(session.workItemId) else { return }
+        busyWorkItemIds.insert(session.workItemId)
+        defer { busyWorkItemIds.remove(session.workItemId) }
+        await performMutation { endpoint, token in
+            let targetStageId = approval.childStageId.isEmpty ? session.stageId : approval.childStageId
+            try await self.api.respondToApproval(
+                endpoint: endpoint,
+                token: token,
+                stageId: targetStageId,
+                requestId: approval.approvalId,
+                attempt: approval.attempt,
+                decision: "allow",
+                message: nil,
+                answers: answers
+            )
+            await self.refreshSingleSession(workItemId: session.workItemId)
+        }
+    }
+
+    public func skipDelegationQuestion(session: CockpitSession, approval: DelegationPendingApproval) async {
+        guard !busyWorkItemIds.contains(session.workItemId) else { return }
+        busyWorkItemIds.insert(session.workItemId)
+        defer { busyWorkItemIds.remove(session.workItemId) }
+        await performMutation { endpoint, token in
+            let targetStageId = approval.childStageId.isEmpty ? session.stageId : approval.childStageId
+            try await self.api.respondToApproval(
+                endpoint: endpoint,
+                token: token,
+                stageId: targetStageId,
+                requestId: approval.approvalId,
+                attempt: approval.attempt,
+                decision: "deny",
+                message: "Skipped from mobile",
                 answers: nil
             )
             await self.refreshSingleSession(workItemId: session.workItemId)
@@ -1291,6 +1493,19 @@ public final class AppState {
         }
     }
 
+    public func switchServiceTier(session: CockpitSession, serviceTier: String) async {
+        await performMutation { endpoint, token in
+            try await self.api.switchServiceTier(
+                endpoint: endpoint,
+                token: token,
+                stageId: session.stageId,
+                attempt: session.attempts,
+                serviceTier: serviceTier
+            )
+            await self.refreshSingleSession(workItemId: session.workItemId)
+        }
+    }
+
     public func requestAgentHandoff(
         session: CockpitSession,
         targetAgentId: String,
@@ -1322,6 +1537,9 @@ public final class AppState {
                 stopActiveDelegations: stopActiveDelegations
             )
             await refreshSingleSession(workItemId: session.workItemId)
+            if !response.degradations.isEmpty {
+                transientStatusNotice = response.degradations.joined(separator: " · ")
+            }
             return .accepted(pending: response.pending)
         } catch let error as ArmilAPIError {
             if case .activeDelegationsConflict(let message, let delegations) = error {
@@ -1431,19 +1649,290 @@ public final class AppState {
     public func setCollaboration(
         session: CockpitSession,
         enabled: Bool? = nil,
-        strategy: CollaborationStrategy? = nil
+        strategy: CollaborationStrategy? = nil,
+        strategyScope: String? = nil,
+        reviewers: [CollaborationReviewerSpec]? = nil
     ) async {
+        let isV3Session = (session.collaboration?.policy.isV3 == true) || supportsCollaborationV3
+        if isV3Session {
+            let current = session.collaboration?.policy
+            // In V3, callers using legacy `setCollaboration` preserve orthogonal axes safely.
+            let nextStrategy = strategy ?? current?.strategy ?? .auto
+            let nextProcessEnabled: Bool
+            if let enabled {
+                if strategy == nil && reviewers == nil {
+                    nextProcessEnabled = enabled
+                } else {
+                    nextProcessEnabled = current?.effectiveProcessEnabled ?? false
+                }
+            } else {
+                nextProcessEnabled = current?.effectiveProcessEnabled ?? false
+            }
+            await patchCollaborationV3(
+                session: session,
+                processEnabled: nextProcessEnabled,
+                strategy: nextStrategy,
+                strategyScope: strategyScope,
+                reviewers: reviewers
+            )
+            return
+        }
         await performMutation { endpoint, token in
             let response = try await self.api.setCollaboration(
                 endpoint: endpoint,
                 token: token,
                 stageId: session.stageId,
                 enabled: enabled,
-                strategy: strategy
+                strategy: strategy,
+                strategyScope: strategyScope,
+                reviewers: reviewers
             )
             let patched = session.updating(collaborationPatch: (true, response.collaboration))
             self.replaceSession(patched)
             await self.refreshSingleSession(workItemId: session.workItemId)
+        }
+    }
+
+    /// Collaboration 3.0 versioned PATCH (`version: 3` + current `revision`).
+    /// Strictly separates `processEnabled` (Axis 1: autonomous delegation) from `strategy / strategyScope / reviewers` (Axis 2: delivery review).
+    /// Auto-refreshes the session on `409` revision conflict.
+    public func patchCollaborationV3(
+        session: CockpitSession,
+        processEnabled: Bool? = nil,
+        strategy: CollaborationStrategy? = nil,
+        strategyScope: String? = nil,
+        reviewers: [CollaborationReviewerSpec]? = nil,
+        confirmation: CollaborationConfirmationMode? = nil,
+        confirmModels: [String]? = nil,
+        relayLimit: Int? = nil,
+        maxRecoveries: Int? = nil
+    ) async {
+        guard !isMutatingDisabled else {
+            offlineBannerMessage = t("当前离线，重连后可继续操作。", "Offline — reconnect to send changes.")
+            return
+        }
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else {
+            rootRoute = .pairing(revocationBanner: nil)
+            return
+        }
+
+        let currentPolicy = session.collaboration?.policy
+        let nextProcess = processEnabled ?? currentPolicy?.effectiveProcessEnabled ?? false
+        let nextStrategy = strategy ?? currentPolicy?.strategy ?? .auto
+        let nextEnabled = nextProcess || nextStrategy != .auto
+        let currentRevision = currentPolicy?.revision ?? 0
+
+        let patch = URLSessionAPIClient.CollaborationPatchBody(
+            version: 3,
+            revision: currentRevision,
+            processEnabled: nextProcess,
+            enabled: nextEnabled,
+            strategy: strategy,
+            strategyScope: strategyScope,
+            reviewers: reviewers,
+            confirmation: confirmation,
+            confirmModels: confirmModels,
+            relayLimit: relayLimit,
+            maxRecoveries: maxRecoveries
+        )
+
+        do {
+            let response = try await api.patchCollaboration(
+                endpoint: endpoint,
+                token: token,
+                stageId: session.stageId,
+                patch: patch
+            )
+            if let collab = response.collaboration {
+                replaceSession(session.updating(collaborationPatch: (true, collab)))
+            }
+            await refreshSingleSession(workItemId: session.workItemId)
+        } catch let error as ArmilAPIError {
+            if error.isConflict {
+                transientStatusNotice = t(
+                    "协作设置已在其他端更新，已自动刷新最新状态，请重试。",
+                    "Collaboration settings changed elsewhere. Refreshed — please retry."
+                )
+                await refreshSingleSession(workItemId: session.workItemId)
+            } else {
+                handleAPIError(error)
+            }
+        } catch {
+            isOffline = true
+            offlineBannerMessage = t("Mac 离线 · 重连中", "Mac offline · Reconnecting")
+        }
+    }
+
+    public func openDelegationInspector(workItemId: String, delegationId: String) {
+        inspectedDelegation = InspectedDelegationTarget(workItemId: workItemId, delegationId: delegationId)
+        Task {
+            _ = await refreshDelegationDetail(delegationId: delegationId)
+            if let stageId = session(by: workItemId)?.stageId {
+                _ = await refreshCollaborationRoutes(stageId: stageId)
+            }
+        }
+    }
+
+    public func refreshDelegationDetail(delegationId: String) async -> DelegationDetailResponse? {
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return nil }
+        do {
+            let detail = try await api.fetchDelegationDetail(endpoint: endpoint, token: token, delegationId: delegationId)
+            delegationDetailsById[delegationId] = detail
+            return detail
+        } catch let error as ArmilAPIError {
+            if error.isRevokedOrUnauthorized {
+                handleRevocation(message: error.localizedDescription)
+            }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    public func refreshCollaborationRoutes(stageId: String) async -> [CollaborationRoute] {
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return [] }
+        do {
+            let response = try await api.fetchCollaborationRoutes(endpoint: endpoint, token: token, stageId: stageId, projectId: nil)
+            collaborationRoutesByStageId[stageId] = response.routes
+            return response.routes
+        } catch let error as ArmilAPIError {
+            if error.isRevokedOrUnauthorized {
+                handleRevocation(message: error.localizedDescription)
+            }
+            return collaborationRoutesByStageId[stageId] ?? []
+        } catch {
+            return collaborationRoutesByStageId[stageId] ?? []
+        }
+    }
+
+    /// Unified Collaboration 3.0 control endpoint (`POST /api/v1/delegations/:id/control`).
+    /// Carries `{ requestId, revision, runNo, attemptNo, action, routeId?, reason? }` and auto-refreshes detail & session on 409 conflict.
+    public func controlDelegation(
+        session: CockpitSession,
+        delegation: CollaborationDelegation,
+        action: TaskCommandAction,
+        routeId: String? = nil,
+        reason: String? = nil,
+        requestId: String? = nil
+    ) async -> Bool {
+        guard !isMutatingDisabled else {
+            offlineBannerMessage = t("当前离线，重连后可继续操作。", "Offline — reconnect to send changes.")
+            return false
+        }
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else {
+            rootRoute = .pairing(revocationBanner: nil)
+            return false
+        }
+        guard let task = delegation.task else {
+            transientStatusNotice = t("该子任务不支持 V3 干预控制。", "This subtask does not support V3 control.")
+            return false
+        }
+        guard !busyDelegationIds.contains(delegation.id) else { return false }
+        busyDelegationIds.insert(delegation.id)
+        defer { busyDelegationIds.remove(delegation.id) }
+
+        let command = TaskCommand(
+            requestId: requestId ?? UUID().uuidString,
+            revision: task.revision,
+            runNo: task.runNo,
+            attemptNo: task.attemptNo,
+            action: action,
+            reason: reason,
+            routeId: routeId
+        )
+
+        do {
+            let response = try await api.controlDelegation(
+                endpoint: endpoint,
+                token: token,
+                delegationId: delegation.id,
+                command: command
+            )
+            if let collab = response.collaboration {
+                replaceSession(session.updating(collaborationPatch: (true, collab)))
+            }
+            _ = await refreshDelegationDetail(delegationId: delegation.id)
+            await refreshSingleSession(workItemId: session.workItemId)
+            return true
+        } catch let error as ArmilAPIError {
+            if error.isConflict {
+                transientStatusNotice = t(
+                    "子任务状态已变化，已自动刷新最新详情。",
+                    "Subtask state changed. Refreshed latest detail."
+                )
+                _ = await refreshDelegationDetail(delegationId: delegation.id)
+                await refreshSingleSession(workItemId: session.workItemId)
+            } else {
+                handleAPIError(error)
+            }
+            return false
+        } catch {
+            isOffline = true
+            offlineBannerMessage = t("Mac 离线 · 重连中", "Mac offline · Reconnecting")
+            return false
+        }
+    }
+
+    /// Sends versioned supplementary instructions to a V3 child stage (`POST /api/v1/stages/:childStageId/input`).
+    /// Strictly attaches BOTH `clientMessageId` and `delegation: { revision, runNo, attemptNo }` for V3 tasks.
+    public func sendDelegationSupplement(
+        session: CockpitSession,
+        delegation: CollaborationDelegation,
+        body: String,
+        clientMessageId: String
+    ) async -> Bool {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard !isMutatingDisabled else {
+            offlineBannerMessage = t("当前离线，重连后可继续操作。", "Offline — reconnect to send changes.")
+            return false
+        }
+        guard let endpoint = validatedEndpoint, let token = credentials?.token else {
+            rootRoute = .pairing(revocationBanner: nil)
+            return false
+        }
+        guard let childStageId = delegation.childStageId, !childStageId.isEmpty else {
+            transientStatusNotice = t("子任务尚未分配执行阶段。", "Subtask stage is not ready yet.")
+            return false
+        }
+        let childAttempt = delegationDetailsById[delegation.id]?.childSession?.attempts
+            ?? delegation.execution?.stageAttempt
+            ?? delegation.attempt
+            ?? 1
+        let delegationVersion = delegation.task.map {
+            StageInputDelegationVersion(revision: $0.revision, runNo: $0.runNo, attemptNo: $0.attemptNo)
+        }
+
+        do {
+            try await api.sendVersionedInput(
+                endpoint: endpoint,
+                token: token,
+                stageId: childStageId,
+                attempt: childAttempt,
+                body: trimmed,
+                attachments: [],
+                clientMessageId: clientMessageId,
+                delegation: delegationVersion
+            )
+            _ = await refreshDelegationDetail(delegationId: delegation.id)
+            await refreshSingleSession(workItemId: session.workItemId)
+            return true
+        } catch let error as ArmilAPIError {
+            if error.isConflict {
+                transientStatusNotice = t(
+                    "子任务执行版本已变化，已自动刷新最新状态，请核对后再补充指令。",
+                    "Subtask execution version changed. Refreshed — please retry."
+                )
+                _ = await refreshDelegationDetail(delegationId: delegation.id)
+                await refreshSingleSession(workItemId: session.workItemId)
+            } else {
+                handleAPIError(error)
+            }
+            return false
+        } catch {
+            isOffline = true
+            offlineBannerMessage = t("Mac 离线 · 重连中", "Mac offline · Reconnecting")
+            return false
         }
     }
 
@@ -1489,6 +1978,13 @@ public final class AppState {
     }
 
     public func cancelDelegation(session: CockpitSession, delegationId: String) async {
+        // Strictly guard V3 tasks: calling legacy `/delegations/:id/cancel` returns 409 on Core.
+        let known = session.collaboration?.delegations.first(where: { $0.id == delegationId })
+            ?? delegationDetailsById[delegationId]?.delegation
+        if let known, known.task != nil {
+            _ = await controlDelegation(session: session, delegation: known, action: .cancel)
+            return
+        }
         await performMutation { endpoint, token in
             try await self.api.cancelDelegation(
                 endpoint: endpoint,

@@ -86,7 +86,15 @@ private final class MockArmilAPIClient: ArmilAPIClientProtocol, @unchecked Senda
     func pauseGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int) async throws {}
     func resumeGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int) async throws {}
     func clearGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int, confirmInterrupt: Bool) async throws {}
-    func setCollaboration(endpoint: ValidatedEndpoint, token: String, stageId: String, enabled: Bool?, strategy: CollaborationStrategy?) async throws -> CollaborationPatchResponse {
+    func setCollaboration(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        stageId: String,
+        enabled: Bool?,
+        strategy: CollaborationStrategy?,
+        strategyScope: String?,
+        reviewers: [CollaborationReviewerSpec]?
+    ) async throws -> CollaborationPatchResponse {
         CollaborationPatchResponse(collaboration: SessionCollaborationState(enabled: enabled ?? true, strategy: strategy ?? .auto))
     }
     func setCollaborationPaused(endpoint: ValidatedEndpoint, token: String, stageId: String, paused: Bool) async throws -> CollaborationPatchResponse? {
@@ -143,7 +151,7 @@ final class StateMachineAndPolicyTests: XCTestCase {
         let machine = ColdLaunchHandshakeMachine(api: api, keychain: keychain)
 
         let outcome = await machine.run()
-        guard case .authenticated(_, let whoAmI, _, let latency) = outcome else {
+        guard case .authenticated(_, let whoAmI, _, let latency, _) = outcome else {
             return XCTFail("Expected .authenticated, got \(outcome)")
         }
         XCTAssertEqual(whoAmI.hostName, "mac-studio")
@@ -831,7 +839,7 @@ final class StateMachineAndPolicyTests: XCTestCase {
 
         let machine = ColdLaunchHandshakeMachine(api: api, keychain: keychain)
         let fallbackOutcome = await machine.run(cachedSnapshot: cached)
-        guard case .authenticated(_, let whoAmI, let snap, _) = fallbackOutcome else {
+        guard case .authenticated(_, let whoAmI, let snap, _, _) = fallbackOutcome else {
             return XCTFail("Expected cached-fallback .authenticated when health & whoami pass, got \(fallbackOutcome)")
         }
         XCTAssertEqual(api.lastCockpitLimit, 1)
@@ -860,6 +868,380 @@ final class StateMachineAndPolicyTests: XCTestCase {
         XCTAssertFalse(report.steps[2].succeeded)
         XCTAssertFalse(report.allPassed)
         XCTAssertTrue(report.steps[2].detail.contains("/api/v1/cockpit"))
+    }
+
+    // MARK: - IOS-MA-02 ~ IOS-MA-04 Multi-Agent Policies, Icons, Search & Presets
+
+    func testBrandIconRegistryResolves33PlusEnginesAndCustomFallback() {
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "claude-code"), "claude")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(agentId: "local-claude"), "claude")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "dsh"), "dsh")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "workbuddy"), "codebuddy")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "qwen-code"), "qwen")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "gemini-cli"), "gemini")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(agentId: "local-omp"), "omp")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "opencode"), "opencode")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(engine: "custom:corp-agent"), "custom")
+        XCTAssertEqual(AgentBrandIconRegistry.resolveKey(agentId: "local-unknown-cli"), "custom")
+        XCTAssertGreaterThanOrEqual(AgentBrandIconRegistry.knownIconKeys.count, 33)
+    }
+
+    func testSessionCapabilityPolicyDrivesGoalPermissionsServiceTierAndQuotaBars() {
+        let ompCaps = EngineCapabilities(
+            effort: true,
+            serviceTier: false,
+            permissionModes: ["auto"],
+            hostApproval: .none,
+            accountPool: .hostOnly,
+            goalMode: .none
+        )
+        let ompAgent = AgentDescriptor(
+            id: "local-omp",
+            name: "Oh My Pi",
+            engine: "omp",
+            shortName: "OMP",
+            safetyTier: .l3Snapshot,
+            capabilities: ompCaps
+        )
+        XCTAssertFalse(SessionCapabilityPolicy.supportsGoalMode(agent: ompAgent))
+        XCTAssertEqual(SessionCapabilityPolicy.availablePermissionModes(for: ompAgent), [.auto])
+        XCTAssertTrue(SessionCapabilityPolicy.showsL3SnapshotPermissionHint(for: ompAgent))
+
+        let dshCaps = EngineCapabilities(
+            effort: false,
+            serviceTier: false,
+            permissionModes: ["default", "auto", "bypassPermissions"],
+            hostApproval: .acpHost,
+            accountPool: .envProfiles,
+            goalMode: .none
+        )
+        let dshAgent = AgentDescriptor(
+            id: "local-dsh",
+            name: "Doubao Shell",
+            engine: "dsh",
+            shortName: "DSH",
+            safetyTier: .l2HostGate,
+            capabilities: dshCaps
+        )
+        XCTAssertFalse(SessionCapabilityPolicy.supportsGoalMode(agent: dshAgent))
+        XCTAssertFalse(SessionCapabilityPolicy.showsL3SnapshotPermissionHint(for: dshAgent))
+        XCTAssertEqual(
+            SessionCapabilityPolicy.availablePermissionModes(for: dshAgent),
+            [.default, .auto, .bypassPermissions]
+        )
+
+        // Legacy Core (capabilities == nil) preserves full backward compatibility
+        let legacyAgent = AgentDescriptor(id: "local-claude", name: "Claude")
+        XCTAssertTrue(SessionCapabilityPolicy.supportsGoalMode(agent: legacyAgent))
+        XCTAssertEqual(SessionCapabilityPolicy.availablePermissionModes(for: legacyAgent), PermissionMode.allCases)
+
+        // Quota bars shown ONLY for `full-isolated` (or legacy nil) when windows exist
+        let sampleQuota = CockpitEngineQuota(windows: [CockpitQuotaWindow(label: "5H", usedPercent: 30)])
+        XCTAssertTrue(SessionCapabilityPolicy.shouldShowQuotaBars(accountPool: .fullIsolated, quota: sampleQuota))
+        XCTAssertFalse(SessionCapabilityPolicy.shouldShowQuotaBars(accountPool: .envProfiles, quota: sampleQuota))
+        XCTAssertFalse(SessionCapabilityPolicy.shouldShowQuotaBars(accountPool: .hostOnly, quota: sampleQuota))
+        XCTAssertFalse(SessionCapabilityPolicy.shouldShowQuotaBars(accountPool: .fullIsolated, quota: nil))
+
+        // Goal capabilities override engine-ID checks
+        let customGoalSession = makeSession(
+            status: .running,
+            agentId: "local-custom:goal-bot",
+            goal: GoalState(
+                active: true,
+                objective: "Finish",
+                capabilities: SessionGoalCapabilities(
+                    supported: true,
+                    canPauseResume: true,
+                    canEdit: true,
+                    supportsTokenBudget: true,
+                    stateSync: "inferred"
+                )
+            )
+        )
+        XCTAssertTrue(SessionCapabilityPolicy.supportsGoalPauseResume(session: customGoalSession))
+        XCTAssertTrue(SessionCapabilityPolicy.supportsGoalTokenBudget(session: customGoalSession))
+        XCTAssertTrue(SessionCapabilityPolicy.requiresInterruptConfirmToClearGoal(session: customGoalSession))
+    }
+
+    func testAgentPickerSearchHandoffPartitioningAndCollaborationPresetMatcher() {
+        let agents = [
+            AgentDescriptor(id: "local-claude", name: "Claude Code", engine: "claude-code", shortName: "Claude", sortOrder: 1),
+            AgentDescriptor(id: "local-codex", name: "Codex", engine: "codex", shortName: "Codex", sortOrder: 2),
+            AgentDescriptor(id: "local-dsh", name: "Doubao Shell", engine: "dsh", shortName: "DSH", sortOrder: 10),
+            AgentDescriptor(id: "local-omp", name: "Oh My Pi", engine: "omp", shortName: "OMP", sortOrder: 20),
+            AgentDescriptor(
+                id: "local-custom:corp",
+                name: "Corp Agent",
+                engine: "custom:corp",
+                shortName: "Corp",
+                sortOrder: 30,
+                capabilities: EngineCapabilities(nativeResume: .none)
+            ),
+        ]
+
+        // 1. Search bar threshold > 4 and multi-field matching
+        XCTAssertFalse(AgentPickerPolicy.shouldShowSearchBar(agentCount: 4))
+        XCTAssertTrue(AgentPickerPolicy.shouldShowSearchBar(agentCount: 5))
+        XCTAssertEqual(AgentPickerPolicy.filter(agents: agents, query: "dsh").map(\.id), ["local-dsh"])
+        XCTAssertEqual(AgentPickerPolicy.filter(agents: agents, query: "corp").map(\.id), ["local-custom:corp"])
+        XCTAssertEqual(AgentPickerPolicy.filter(agents: agents, query: "  ").count, 5)
+
+        // 2. Handoff partitioning into Current / Previously Participated / Other Enabled
+        let sessionWithNative = CockpitSession(
+            workItemId: "wi_p",
+            stageId: "st_p",
+            callsign: "P001",
+            title: "Multi-agent thread",
+            projectId: "proj_1",
+            projectName: "armil",
+            status: .readyReview,
+            agentId: "local-claude",
+            nativeAgents: [
+                "local-dsh": SessionNativeAgentRecord(attempt: 1, engine: "dsh"),
+                "local-custom:corp": SessionNativeAgentRecord(attempt: 2, engine: "custom:corp"),
+            ]
+        )
+        let sections = AgentPickerPolicy.partitionForHandoff(agents: agents, session: sessionWithNative)
+        XCTAssertEqual(sections.current?.id, "local-claude")
+        XCTAssertEqual(sections.previouslyParticipated.map(\.id), ["local-dsh", "local-custom:corp"])
+        XCTAssertEqual(sections.otherEnabled.map(\.id), ["local-codex", "local-omp"])
+        XCTAssertTrue(AgentPickerPolicy.canNativeResume(agent: agents[2], in: sessionWithNative))
+        XCTAssertFalse(AgentPickerPolicy.canNativeResume(agent: agents[4], in: sessionWithNative))
+
+        // 3. Collaboration Preset slot matching & skipped disabled engines
+        let cnFastPreset = CollaborationPreset(
+            id: "builtin-cn-fast",
+            name: "国产高速复核",
+            strategy: .dualReview,
+            defaultScope: "session",
+            slots: [
+                CollaborationPresetSlot(role: "logic", engine: "dsh"),
+                CollaborationPresetSlot(role: "style", engine: "kimi"),
+            ],
+            isBuiltin: true
+        )
+        let matched = CollaborationPresetMatcher.match(
+            preset: cnFastPreset,
+            eligibleAgents: agents,
+            currentAgentId: "local-claude"
+        )
+        XCTAssertEqual(matched.reviewers.map(\.agentId), ["local-dsh"])
+        XCTAssertEqual(matched.reviewers.first?.focus, "logic")
+        XCTAssertEqual(matched.skippedEngines, ["kimi"])
+    }
+
+    // MARK: - Collaboration 3.0 Formatters, Delivery Gap, Focus Queue & Reassign Policies
+
+    func testCollaborationV3FormattersAndExecutionTruth() {
+        // 1. Model & Route summaries (local route always tagged "上游未确认")
+        let unstartedQueued = CollaborationDelegation(
+            id: "d1",
+            targetModel: "claude-opus-4-6",
+            targetEffort: "high",
+            title: "Audit",
+            status: "queued",
+            startApprovalStatus: "pending",
+            task: CollaborationTask(
+                route: CollaborationRoute(
+                    id: "r1", agentId: "local-claude", name: "Claude", engine: "claude-code",
+                    tier: 1, model: "claude-opus-4-6", effort: "high", accountLabel: "主号", routeLabel: "官方直连"
+                )
+            )
+        )
+        XCTAssertEqual(CollaborationV3Formatter.modelSummary(for: unstartedQueued, language: .zhHans), "拟用 claude-opus-4-6 · high")
+        XCTAssertEqual(CollaborationV3Formatter.routeSummary(for: unstartedQueued, language: .zhHans), "主号 · 官方直连（上游未确认）")
+        XCTAssertEqual(CollaborationV3Formatter.attemptUsageText(for: unstartedQueued, language: .zhHans), "尚未启动")
+
+        let unstartedCancelled = CollaborationDelegation(id: "d2", title: "Cancelled", status: "cancelled")
+        XCTAssertEqual(CollaborationV3Formatter.attemptUsageText(for: unstartedCancelled, language: .zhHans), "未启动（不计执行）")
+
+        let startedNoReportNoTokens = CollaborationDelegation(
+            id: "d3",
+            targetModel: "gpt-5.3-codex",
+            title: "Check",
+            status: "completed",
+            execution: DelegationExecution(
+                stageAttempt: 1,
+                inputSeq: 1,
+                requestedModel: "gpt-5.3-codex",
+                reportedModel: nil,
+                accountLabel: nil,
+                routeLabel: nil,
+                inputTokens: nil,
+                outputTokens: nil,
+                durationMs: 2500
+            )
+        )
+        XCTAssertEqual(CollaborationV3Formatter.modelSummary(for: startedNoReportNoTokens, language: .zhHans), "请求 gpt-5.3-codex · 实际未确认")
+        XCTAssertEqual(CollaborationV3Formatter.routeSummary(for: startedNoReportNoTokens, language: .zhHans), "渠道未确认")
+        let unknownUsage = CollaborationV3Formatter.attemptUsageText(for: startedNoReportNoTokens, language: .zhHans)
+        XCTAssertTrue(unknownUsage.contains("用量 未知"))
+        XCTAssertFalse(unknownUsage.contains("0 tokens"))
+
+        let startedMatched = CollaborationDelegation(
+            id: "d4",
+            title: "Confirmed",
+            status: "completed",
+            execution: DelegationExecution(
+                requestedModel: "claude-sonnet-4-5",
+                reportedModel: "claude-sonnet-4-5",
+                inputTokens: 1200,
+                outputTokens: 450,
+                durationMs: 8200
+            )
+        )
+        XCTAssertEqual(CollaborationV3Formatter.modelSummary(for: startedMatched, language: .zhHans), "已确认 claude-sonnet-4-5")
+        XCTAssertTrue(CollaborationV3Formatter.attemptUsageText(for: startedMatched, language: .zhHans).contains("1,200"))
+
+        let startedDiverged = CollaborationDelegation(
+            id: "d5",
+            title: "Diverged",
+            status: "completed",
+            execution: DelegationExecution(
+                requestedModel: "gpt-5.3-codex",
+                reportedModel: "gpt-5.3-codex-mini"
+            )
+        )
+        XCTAssertEqual(CollaborationV3Formatter.modelSummary(for: startedDiverged, language: .zhHans), "请求 gpt-5.3-codex · 引擎报告 gpt-5.3-codex-mini")
+
+        // 2. Chain usage summary (never 0 when unmeasured; appends unknownAttempts)
+        let unstartedChain = ChainExecutionSummary(chainId: "c0", used: 0, limit: 6, startedCount: 0, usage: CollaborationUsageSummary())
+        XCTAssertEqual(CollaborationV3Formatter.chainUsageText(for: unstartedChain, language: .zhHans), "尚未启动")
+
+        let allUnknownChain = ChainExecutionSummary(chainId: "c1", used: 1, limit: 6, startedCount: 2, usage: CollaborationUsageSummary(measuredAttempts: 0, unknownAttempts: 2))
+        XCTAssertEqual(CollaborationV3Formatter.chainUsageText(for: allUnknownChain, language: .zhHans), "未知")
+
+        let partialUnknownChain = ChainExecutionSummary(chainId: "c2", used: 2, limit: 6, startedCount: 3, usage: CollaborationUsageSummary(inputTokens: 5000, outputTokens: 1000, measuredAttempts: 2, unknownAttempts: 1))
+        XCTAssertTrue(CollaborationV3Formatter.chainUsageText(for: partialUnknownChain, language: .zhHans).contains("另有 1 次未知"))
+
+        // 3. Control log actor formatting (`mobile:*` -> `你（移动端）`)
+        XCTAssertEqual(CollaborationV3Formatter.actorDisplayName("mobile:iphone-1", language: .zhHans), "你（移动端）")
+        XCTAssertEqual(CollaborationV3Formatter.actorDisplayName("core", language: .zhHans), "核心")
+        XCTAssertEqual(CollaborationV3Formatter.actorDisplayName("agent:local-claude", language: .zhHans), "主 Agent")
+
+        // 4. V3 task status priority order
+        let waived = CollaborationDelegation(id: "s1", title: "T", status: "failed", task: CollaborationTask(owner: "user", waived: true))
+        XCTAssertEqual(waived.v3StatusTitle(language: .zhHans), "要求已撤销")
+        let stopUnc = CollaborationDelegation(id: "s2", title: "T", status: "stop_unconfirmed", task: CollaborationTask(owner: "user"))
+        XCTAssertEqual(stopUnc.v3StatusTitle(language: .zhHans), "停止未确认")
+        let takenOver = CollaborationDelegation(id: "s3", title: "T", status: "running", task: CollaborationTask(owner: "user"))
+        XCTAssertEqual(takenOver.v3StatusTitle(language: .zhHans), "由你接管")
+        let held = CollaborationDelegation(id: "s4", title: "T", status: "running", task: CollaborationTask(hold: "渠道受限"))
+        XCTAssertEqual(held.v3StatusTitle(language: .zhHans), "等你确认")
+        let pendingReturn = CollaborationDelegation(id: "s5", title: "T", status: "completed", deliveredToParent: false, task: CollaborationTask())
+        XCTAssertEqual(pendingReturn.v3StatusTitle(language: .zhHans), "待回传")
+        let returnedHandled = CollaborationDelegation(
+            id: "s6", title: "T", status: "completed", deliveredToParent: true,
+            task: CollaborationTask(findings: [CollaborationFinding(decision: "adopted", evidence: "a.swift:1", reason: "ok", verification: "tested")])
+        )
+        XCTAssertEqual(returnedHandled.v3StatusTitle(language: .zhHans), "已处理")
+    }
+
+    func testCollaborationV3DeliveryGapFocusQueueTakeoverAndReassignPolicy() {
+        // 1. deliveryGap blocks accept even on readyReview + serverCanAccept=true
+        let gappedSession = makeSession(
+            id: "wi_gap",
+            status: .readyReview,
+            serverCanAccept: true,
+            collaboration: SessionCollaborationState(
+                deliveryGap: "仍有 1 项复核结论未处理",
+                policy: SessionCollaborationPolicy(enabled: true, version: 3, revision: 2, processEnabled: true, strategy: .verify)
+            )
+        )
+        XCTAssertEqual(SessionPolicy.canAccept(session: gappedSession), .blocked(reason: "仍有 1 项复核结论未处理"))
+
+        // 2. Focus Queue & Needs Me recognition for hold, stop_unconfirmed, loop_detected, takeover, delegation_start
+        let heldDel = CollaborationDelegation(
+            id: "del_hold", title: "核查索引", status: "failed",
+            task: CollaborationTask(owner: "agent", hold: "403 渠道拒绝客户端")
+        )
+        let heldSession = makeSession(
+            id: "wi_hold", status: .running,
+            collaboration: SessionCollaborationState(policy: SessionCollaborationPolicy(enabled: true, version: 3), delegations: [heldDel])
+        )
+        XCTAssertEqual(
+            SessionPolicy.focusCardKind(for: heldSession),
+            .delegationAttention(.heldTask(delegationId: "del_hold", title: "核查索引", reason: "403 渠道拒绝客户端"))
+        )
+
+        let stopSession = makeSession(
+            id: "wi_stop", status: .running,
+            collaboration: SessionCollaborationState(
+                policy: SessionCollaborationPolicy(enabled: true, version: 3),
+                blockedReason: "stop_unconfirmed",
+                blockedDetail: "旧子进程退出未确认"
+            )
+        )
+        XCTAssertEqual(
+            SessionPolicy.focusCardKind(for: stopSession),
+            .delegationAttention(.stopUnconfirmed(delegationId: nil, title: nil, detail: "旧子进程退出未确认"))
+        )
+
+        let loopSession = makeSession(
+            id: "wi_loop", status: .running,
+            collaboration: SessionCollaborationState(
+                policy: SessionCollaborationPolicy(enabled: true, version: 3),
+                blockedReason: "loop_detected",
+                blockedDetail: "循环检测触发"
+            )
+        )
+        XCTAssertEqual(
+            SessionPolicy.focusCardKind(for: loopSession),
+            .delegationAttention(.loopDetected(detail: "循环检测触发"))
+        )
+
+        let takeoverDel = CollaborationDelegation(
+            id: "del_to", title: "人工接管复核", status: "completed",
+            conclusion: "完成排查", readonlyVerification: "clean", deliveredToParent: false,
+            execution: DelegationExecution(requestedModel: "gpt-5.3-codex"),
+            task: CollaborationTask(owner: "user", origin: "review")
+        )
+        let takeoverSession = makeSession(
+            id: "wi_to", status: .running,
+            collaboration: SessionCollaborationState(policy: SessionCollaborationPolicy(enabled: true, version: 3), delegations: [takeoverDel])
+        )
+        XCTAssertEqual(
+            SessionPolicy.focusCardKind(for: takeoverSession),
+            .delegationAttention(.userTakeover(delegationId: "del_to", title: "人工接管复核", status: "completed"))
+        )
+
+        // 3. Multi-turn supplementary input allowed on user-owned completed & needs_clarification, blocked when delivered or held
+        XCTAssertTrue(CollaborationV3Policy.canSupplementChildInput(delegation: takeoverDel))
+        XCTAssertTrue(CollaborationV3Policy.canReturnResult(delegation: takeoverDel))
+        XCTAssertTrue(CollaborationV3Policy.canWaive(delegation: takeoverDel))
+
+        let agentCompletedDel = CollaborationDelegation(
+            id: "del_ac", title: "Auto done", status: "completed", deliveredToParent: false,
+            task: CollaborationTask(owner: "agent", origin: "auto")
+        )
+        XCTAssertFalse(CollaborationV3Policy.canSupplementChildInput(delegation: agentCompletedDel))
+        XCTAssertFalse(CollaborationV3Policy.canReturnResult(delegation: agentCompletedDel))
+        XCTAssertFalse(CollaborationV3Policy.canWaive(delegation: agentCompletedDel))
+
+        // 4. Deep link V3 events prefer queue landing
+        let startLink = DeepLinkRouter.parse(URL(string: "armil://session/wi_1?event=delegation_start")!)
+        XCTAssertEqual(startLink, ArmilDeepLink(workItemId: "wi_1", event: .delegationStart))
+        XCTAssertEqual(startLink?.prefersQueueLanding, true)
+
+        let takeoverLink = DeepLinkRouter.parse(URL(string: "armil://session/wi_1?event=delegation_takeover")!)
+        XCTAssertEqual(takeoverLink, ArmilDeepLink(workItemId: "wi_1", event: .delegationTakeover))
+        XCTAssertEqual(takeoverLink?.prefersQueueLanding, true)
+
+        // 5. Reassign candidate filtering honors availability, minProtection tier, policy exclusions, and slot locks
+        let routes = [
+            CollaborationRoute(id: "r_l1", agentId: "local-codex", name: "Codex", engine: "codex", tier: 1, model: "gpt-5.3-codex"),
+            CollaborationRoute(id: "r_l2", agentId: "local-dsh", name: "DSH", engine: "dsh", tier: 2, model: "doubao"),
+            CollaborationRoute(id: "r_l3", agentId: "local-omp", name: "OMP", engine: "omp", tier: 3, model: "sonnet"),
+            CollaborationRoute(id: "r_unavail", agentId: "local-codex", name: "Codex Cooling", engine: "codex", tier: 1, model: "gpt-5.3-codex", unavailable: "冷却中"),
+        ]
+        let policy = SessionCollaborationPolicy(enabled: true, version: 3, excludedAgentIds: ["local-dsh"])
+        let lockedTask = CollaborationTask(locks: CollaborationRouteLock(agentId: "local-codex"), slot: "review-0", minProtection: 2)
+        let filtered = CollaborationV3Policy.filterReassignCandidates(routes: routes, policy: policy, task: lockedTask)
+        XCTAssertEqual(filtered.map(\.id), ["r_l1"])
+
+        let unlockedTask = CollaborationTask(slot: nil, minProtection: 2)
+        let filteredUnlocked = CollaborationV3Policy.filterReassignCandidates(routes: routes, policy: policy, task: unlockedTask)
+        XCTAssertEqual(filteredUnlocked.map(\.id), ["r_l1"]) // r_l2 excluded by policy, r_l3 exceeds tier 2, r_unavail unavailable
     }
 
     // MARK: - Helper

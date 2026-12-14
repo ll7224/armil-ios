@@ -270,6 +270,11 @@ public struct HostStatusView: View {
                         }
                         .buttonStyle(.plain)
 
+                        // 4.5 Read-Only Engines & Accounts Overview (`accountPool`-adaptive; admin writes Desktop-only)
+                        if !enabledEngineRows.isEmpty {
+                            enginesOverviewSection
+                        }
+
                         // 5. 7-Day Free Personal Signing Countdown
                         if appState.signingExpiry.isFreeTier {
                             HStack(spacing: ArmilSpacing.sm) {
@@ -345,6 +350,169 @@ public struct HostStatusView: View {
                 await appState.refreshAuxiliaryMetadata()
             }
         }
+    }
+
+    // MARK: - Read-Only Engines & Accounts Overview (IOS-MA-02)
+
+    private struct EngineOverviewRow: Identifiable {
+        let id: String
+        let engine: String
+        let displayName: String
+        let iconKey: String
+        let safetyTier: EngineSafetyTier?
+        let routeLabel: String?
+        let accountPool: AccountPoolCapability?
+        let quota: CockpitEngineQuota?
+        let accounts: [EngineAccountPreview]
+        let activeAccountId: String?
+        let activeAccountName: String?
+    }
+
+    private var enabledEngineRows: [EngineOverviewRow] {
+        if !appState.engineFullViews.isEmpty {
+            return appState.engineFullViews
+                .filter { $0.enabled != false }
+                .sorted { ($0.sortOrder ?? Int.max) < ($1.sortOrder ?? Int.max) }
+                .map { view in
+                    EngineOverviewRow(
+                        id: view.engine,
+                        engine: view.engine,
+                        displayName: view.shortName ?? view.displayName ?? view.engine,
+                        iconKey: view.iconKey ?? view.engine,
+                        safetyTier: view.safetyTier ?? view.capabilities?.collaboration.safetyTier,
+                        routeLabel: view.status?.routeLabel,
+                        accountPool: view.capabilities?.accountPool,
+                        quota: view.status?.quota,
+                        accounts: view.accounts,
+                        activeAccountId: view.accounts.first(where: { $0.active })?.id,
+                        activeAccountName: view.accounts.first(where: { $0.active })?.label
+                    )
+                }
+        }
+        return appState.snapshot.engines
+            .filter { $0.enabled != false }
+            .sorted { ($0.sortOrder ?? Int.max) < ($1.sortOrder ?? Int.max) }
+            .map { status in
+                EngineOverviewRow(
+                    id: status.engine,
+                    engine: status.engine,
+                    displayName: status.shortName ?? status.displayName ?? status.engine,
+                    iconKey: status.iconKey ?? status.engine,
+                    safetyTier: status.safetyTier ?? status.capabilities?.collaboration.safetyTier,
+                    routeLabel: status.routeLabel,
+                    accountPool: status.capabilities?.accountPool,
+                    quota: status.quota,
+                    accounts: status.accountsPreview,
+                    activeAccountId: status.activeAccountId,
+                    activeAccountName: status.activeAccountName
+                )
+            }
+    }
+
+    private var enginesOverviewSection: some View {
+        VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+            HStack {
+                Text(appState.t("已接入引擎（只读）", "Connected Engines (Read-Only)"))
+                    .font(ArmilTypography.bodyLgMedium)
+                    .foregroundStyle(ArmilColors.textPrimary)
+                Spacer()
+                Text("\(enabledEngineRows.count)")
+                    .font(ArmilTypography.code)
+                    .monospacedDigit()
+                    .foregroundStyle(ArmilColors.textSecondary)
+            }
+
+            VStack(spacing: ArmilSpacing.xs) {
+                ForEach(enabledEngineRows) { row in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: ArmilSpacing.xs) {
+                            AgentBrandIconView(iconKey: row.iconKey, size: 16, color: ArmilColors.textPrimary)
+                            Text(row.displayName)
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(ArmilColors.textPrimary)
+                                .lineLimit(1)
+                            if let tier = row.safetyTier {
+                                ArmilTag(tier.badgeTitle(language: appState.language), tone: .neutral)
+                            }
+                            Spacer()
+                            if let route = row.routeLabel, !route.isEmpty {
+                                Text(route)
+                                    .font(ArmilTypography.code)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        // Adaptive Account Pool summary: 5H/7D bars ONLY for `full-isolated`
+                        if SessionCapabilityPolicy.shouldShowQuotaBars(accountPool: row.accountPool, quota: row.quota),
+                           let windows = row.quota?.windows {
+                            VStack(spacing: 4) {
+                                ForEach(windows, id: \.label) { win in
+                                    HStack(spacing: ArmilSpacing.xs) {
+                                        Text(win.label)
+                                            .font(ArmilTypography.code)
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .frame(width: 34, alignment: .leading)
+                                        GeometryReader { geo in
+                                            let fraction = min(1.0, max(0.0, win.usedPercent / 100.0))
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(ArmilColors.border)
+                                                Capsule()
+                                                    .fill(fraction >= 0.9 ? ArmilColors.stop : ArmilColors.accent)
+                                                    .frame(width: max(2, geo.size.width * fraction))
+                                            }
+                                        }
+                                        .frame(height: 5)
+                                        Text("\(Int(win.usedPercent.rounded()))%")
+                                            .font(ArmilTypography.code)
+                                            .monospacedDigit()
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                            .frame(width: 36, alignment: .trailing)
+                                    }
+                                }
+                            }
+                        } else if row.accountPool == .envProfiles {
+                            let names = row.accounts.map(\.label).filter { !$0.isEmpty }
+                            Text(names.isEmpty
+                                 ? appState.t("环境配置（Env Profiles）", "Env Profiles")
+                                 : "\(appState.t("环境配置", "Profiles")) · \(names.joined(separator: " / "))")
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .lineLimit(2)
+                        } else {
+                            let hostInfo = row.activeAccountName ?? row.accounts.first?.label
+                            Text(hostInfo.map { "\(appState.t("本机凭据", "Host Default")) · \($0)" }
+                                 ?? appState.t("沿用本机凭据", "Host Default"))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(ArmilSpacing.sm)
+                    .background(
+                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                            .fill(ArmilColors.canvas)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                            .strokeBorder(ArmilColors.border, lineWidth: 1)
+                    )
+                }
+            }
+
+            Text(appState.t(
+                "引擎增删、自定义接入与排序请在 Mac 桌面端管理。",
+                "Add, remove, or reorder engines on Mac Desktop."
+            ))
+            .font(ArmilTypography.body)
+            .foregroundStyle(ArmilColors.textSecondary)
+        }
+        .padding(ArmilSpacing.md)
+        .background(
+            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                .fill(ArmilColors.surface)
+        )
     }
 }
 #endif
