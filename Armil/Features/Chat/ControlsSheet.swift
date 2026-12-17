@@ -17,7 +17,7 @@ public struct ControlsSheet: View {
 
     @State private var goalObjectiveInput: String = ""
     @State private var codexTokenBudgetText: String = ""
-    @State private var inspectedDelegation: InspectedDelegationTarget?
+    @State private var showSubtasksOverview: Bool = false
 
     public init(workItemId: String) {
         self.workItemId = workItemId
@@ -118,8 +118,8 @@ public struct ControlsSheet: View {
                     _ = await appState.refreshCollaborationRoutes(stageId: stageId)
                 }
             }
-            .sheet(item: $inspectedDelegation) { target in
-                DelegationInspectorSheet(workItemId: target.workItemId, delegationId: target.delegationId)
+            .sheet(isPresented: $showSubtasksOverview) {
+                SubtasksOverviewSheet(workItemId: workItemId)
                     .environment(appState)
             }
         }
@@ -544,11 +544,18 @@ public struct ControlsSheet: View {
         let currentStrategy = collab?.policy.strategy ?? .auto
         let isPaused = collab?.paused ?? false
         let limitReached = collab?.limitReached ?? false
-        let delegations = collab?.delegations ?? []
-        let pendingApprovals = collab?.pendingApprovals ?? []
         let configuredReviewers = collab?.policy.reviewers ?? []
         let parentChannel = agent?.capabilities?.collaboration.asParent
             ?? appState.engineStatus(for: session.agentId)?.capabilities?.collaboration.asParent
+        let hasSubtaskActivity: Bool = {
+            guard let collab else { return false }
+            return !collab.delegations.isEmpty
+                || !collab.pendingApprovals.isEmpty
+                || collab.hasDeliveryGap
+                || collab.blockedReason != nil
+                || collab.paused
+                || collab.limitReached
+        }()
         let restartNotice: String? = {
             if let notice = collab?.pendingRestartNotice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
                 return notice
@@ -562,223 +569,283 @@ public struct ControlsSheet: View {
             return nil
         }()
 
-        return VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            HStack {
-                Text(isV3Mode
-                     ? appState.t("自主协作 3.0", "Autonomous Collaboration 3.0")
-                     : appState.t("多 Agent 协作", "Collaboration"))
-                    .font(ArmilTypography.bodyMedium)
-                    .foregroundStyle(ArmilColors.textSecondary)
-                Spacer()
-                if let used = collab?.chainDelegationsUsed, let maxCount = collab?.policy.maxDelegationsPerChain ?? collab?.activeChainLimit {
-                    Text(appState.t("额度 \(used)/\(maxCount)", "Limit \(used)/\(maxCount)"))
-                        .font(ArmilTypography.code)
-                        .monospacedDigit()
-                        .foregroundStyle(limitReached ? ArmilColors.stop : ArmilColors.textSecondary)
+        return VStack(alignment: .leading, spacing: ArmilSpacing.md) {
+            // 1. Subtasks & Approvals Entry Card (flat single-layer navigation card opening SubtasksOverviewSheet)
+            if let collab, hasSubtaskActivity {
+                let summary = CollaborationDockSummary.build(
+                    session: session,
+                    collab: collab,
+                    language: appState.language
+                )
+
+                VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                    Text(appState.t("子任务与审批", "Subtasks & Approvals"))
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textSecondary)
+
+                    Button {
+                        ArmilHaptics.tap()
+                        showSubtasksOverview = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                            HStack(spacing: ArmilSpacing.xs) {
+                                if !summary.avatars.isEmpty {
+                                    SubAgentAvatarCluster(avatars: summary.avatars)
+                                } else {
+                                    Image(systemName: "person.2")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(ArmilColors.accent)
+                                }
+                                Text(summary.headline)
+                                    .font(ArmilTypography.bodyLgMedium)
+                                    .monospacedDigit()
+                                    .foregroundStyle(ArmilColors.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: ArmilSpacing.xs)
+                                if let badge = summary.primaryBadge {
+                                    ArmilTag(badge.title, tone: badge.tone.tagTone)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                            }
+
+                            if let gap = collab.deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines), !gap.isEmpty {
+                                Text(gap)
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.stop)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            } else if let blocked = collab.blockedDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !blocked.isEmpty {
+                                Text(blocked)
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.stop)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            } else if let chain = collab.activeChainSummary {
+                                let usageStr = CollaborationV3Formatter.compactChainUsageValue(for: chain, language: appState.language)
+                                Text(appState.t(
+                                    "委派额度 \(chain.used)/\(chain.limit) · 累计启动 \(chain.startedCount) 次 · 用量 \(usageStr)",
+                                    "Quota \(chain.used)/\(chain.limit) · \(chain.startedCount) runs · Usage \(usageStr)"
+                                ))
+                                .font(ArmilTypography.code)
+                                .monospacedDigit()
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .lineLimit(1)
+                            }
+                        }
+                        .padding(ArmilSpacing.sm)
+                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .strokeBorder(
+                                    summary.primaryBadge?.tone == .stop ? ArmilColors.stop.opacity(0.35) : ArmilColors.border,
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.armilCardPress)
                 }
             }
 
-            VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
-                if let gap = collab?.deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines), !gap.isEmpty {
-                    HStack(alignment: .top, spacing: 6) {
-                        ArmilTag(appState.t("待补齐交付", "Delivery Gap"), tone: .stop)
-                        Text(gap)
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.stop)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(ArmilSpacing.xs)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                            .fill(ArmilColors.stopSoft)
-                    )
-                }
-
-                if let blocked = collab?.blockedReason, !blocked.isEmpty {
-                    HStack(spacing: 6) {
-                        ArmilTag(CollaborationV3Formatter.blockedReasonTitle(blocked, language: appState.language), tone: .stop)
-                        if let detail = collab?.blockedDetail, !detail.isEmpty {
-                            Text(detail)
-                                .font(ArmilTypography.body)
-                                .foregroundStyle(ArmilColors.textSecondary)
-                                .lineLimit(2)
-                        }
+            // 2. Collaboration Policy & Guardrails (flat single-layer surface, zero nested subtask cards)
+            VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                HStack {
+                    Text(isV3Mode
+                         ? appState.t("自主协作策略", "Collaboration Policy")
+                         : appState.t("多 Agent 协作", "Collaboration"))
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                    Spacer()
+                    if let used = collab?.chainDelegationsUsed, let maxCount = collab?.policy.maxDelegationsPerChain ?? collab?.activeChainLimit {
+                        Text(appState.t("额度 \(used)/\(maxCount)", "Quota \(used)/\(maxCount)"))
+                            .font(ArmilTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(limitReached ? ArmilColors.stop : ArmilColors.textSecondary)
                     }
                 }
 
-                if let chainSummary = collab?.activeChainSummary {
-                    Text(CollaborationV3Formatter.chainHeaderText(
-                        summary: chainSummary,
-                        maxRecoveries: isV3Mode ? (collab?.policy.effectiveMaxRecoveries ?? 2) : nil,
-                        language: appState.language
-                    ))
-                    .font(ArmilTypography.code)
-                    .monospacedDigit()
-                    .foregroundStyle(ArmilColors.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if isV3Mode {
-                    collaborationV3SettingsContent(
-                        session: session,
-                        policy: collab?.policy,
-                        isReadOnly: isReadOnly
-                    )
-                } else {
-                    // Legacy V2 Master Enable Toggle
-                    HStack(spacing: ArmilSpacing.sm) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appState.t("开启协作模式", "Enable Collaboration"))
-                                .font(ArmilTypography.bodyLgMedium)
-                                .foregroundStyle(ArmilColors.textPrimary)
-                            Text(appState.t("允许当前会话调度并管理其他协作子任务", "Allow delegating and verifying subtasks across agents"))
-                                .font(ArmilTypography.body)
-                                .foregroundStyle(ArmilColors.textSecondary)
-                        }
-                        Spacer()
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { isEnabled },
-                                set: { enabled in
-                                    Task { await appState.setCollaboration(session: session, enabled: enabled) }
-                                }
-                            )
+                VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                    if isV3Mode {
+                        collaborationV3SettingsContent(
+                            session: session,
+                            policy: collab?.policy,
+                            isReadOnly: isReadOnly
                         )
-                        .labelsHidden()
-                        .tint(ArmilColors.accent)
-                        .disabled(isReadOnly)
-                    }
-                }
-
-                // Hot-enable pending restart notice
-                if let restartNotice {
-                    HStack(alignment: .top, spacing: ArmilSpacing.xs) {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ArmilColors.accent)
-                            .padding(.top, 2)
-                        Text(restartNotice)
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(ArmilSpacing.xs)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                            .fill(ArmilColors.accentSoft)
-                    )
-                }
-
-                if !isV3Mode && isEnabled {
-                    if !appState.collaborationPresets.isEmpty {
-                        collaborationPresetsStrip(session: session, isReadOnly: isReadOnly)
-                    }
-                    if !configuredReviewers.isEmpty {
-                        configuredReviewersSection(reviewers: configuredReviewers)
+                    } else {
+                        // Legacy V2 Master Enable Toggle
+                        HStack(spacing: ArmilSpacing.sm) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(appState.t("开启协作模式", "Enable Collaboration"))
+                                    .font(ArmilTypography.bodyLgMedium)
+                                    .foregroundStyle(ArmilColors.textPrimary)
+                                Text(appState.t("允许当前会话调度并管理其他协作子任务", "Allow delegating and verifying subtasks across agents"))
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                            }
+                            Spacer()
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { isEnabled },
+                                    set: { enabled in
+                                        Task { await appState.setCollaboration(session: session, enabled: enabled) }
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .tint(ArmilColors.accent)
+                            .disabled(isReadOnly)
+                        }
                     }
 
-                    Rectangle()
-                        .fill(ArmilColors.border)
-                        .frame(height: 1)
+                    // Hot-enable pending restart notice
+                    if let restartNotice {
+                        HStack(alignment: .top, spacing: ArmilSpacing.xs) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArmilColors.accent)
+                                .padding(.top, 2)
+                            Text(restartNotice)
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(ArmilSpacing.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                .fill(ArmilColors.accentSoft)
+                        )
+                    }
 
-                    // Legacy V2 Strategy 3-way selector (auto / verify / dual_review)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(appState.t("协作策略", "Strategy"))
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.textSecondary)
+                    if !isV3Mode && isEnabled {
+                        if !appState.collaborationPresets.isEmpty {
+                            collaborationPresetsStrip(session: session, isReadOnly: isReadOnly)
+                        }
+                        if !configuredReviewers.isEmpty {
+                            configuredReviewersSection(reviewers: configuredReviewers)
+                        }
 
-                        HStack(spacing: 6) {
-                            ForEach(CollaborationStrategy.allCases, id: \.self) { strategy in
-                                let isSelected = currentStrategy == strategy
-                                Button {
-                                    guard !isSelected else { return }
-                                    Task { await appState.setCollaboration(session: session, strategy: strategy) }
-                                } label: {
-                                    Text(strategy.displayTitle)
-                                        .font(ArmilTypography.bodyMedium)
-                                        .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                                .fill(isSelected ? ArmilColors.accent : ArmilColors.canvas)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                                .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
-                                        )
+                        Rectangle()
+                            .fill(ArmilColors.border)
+                            .frame(height: 1)
+
+                        // Legacy V2 Strategy 3-way selector (auto / verify / dual_review)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(appState.t("协作策略", "Strategy"))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(ArmilColors.textSecondary)
+
+                            HStack(spacing: 6) {
+                                ForEach(CollaborationStrategy.allCases, id: \.self) { strategy in
+                                    let isSelected = currentStrategy == strategy
+                                    Button {
+                                        guard !isSelected else { return }
+                                        Task { await appState.setCollaboration(session: session, strategy: strategy) }
+                                    } label: {
+                                        Text(strategy.displayTitle)
+                                            .font(ArmilTypography.bodyMedium)
+                                            .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
+                                            .frame(maxWidth: .infinity)
+                                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                    .fill(isSelected ? ArmilColors.accent : ArmilColors.canvas)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isReadOnly)
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(isReadOnly)
                             }
-                        }
 
-                        Text(currentStrategy.subtitle)
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
+                            Text(currentStrategy.subtitle)
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                        }
                     }
                 }
+                .padding(ArmilSpacing.sm)
+                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .fill(ArmilColors.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .strokeBorder(ArmilColors.border, lineWidth: 1)
+                )
 
-                if isEnabled {
-                    Rectangle()
-                        .fill(ArmilColors.border)
-                        .frame(height: 1)
+                // Parent channel & safety tier clean footnote
+                if let parentChannel {
+                    let tierText = (agent?.resolvedSafetyTier ?? appState.engineStatus(for: session.agentId)?.safetyTier)?
+                        .badgeTitle(language: appState.language)
+                    let footnote = [
+                        appState.t(
+                            "主控协作通道：\(parentChannel.displayTitle(language: appState.language))",
+                            "Parent channel: \(parentChannel.displayTitle(language: appState.language))"
+                        ),
+                        tierText
+                    ].compactMap { $0 }.joined(separator: " · ")
 
-                    // One-tap Dispatch Verification / Dual Review
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(appState.t("一键补派", "Dispatch Now"))
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.textSecondary)
+                    Text(footnote)
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                        .padding(.top, 2)
+                }
+            }
 
-                        HStack(spacing: ArmilSpacing.xs) {
-                            Button {
-                                Task { await appState.dispatchDelegation(session: session, strategy: .verify) }
-                            } label: {
-                                Text(appState.t("补派兜底校验", "Dispatch Verify"))
-                                    .font(ArmilTypography.bodyMedium)
-                                    .foregroundStyle(ArmilColors.accent)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                            .fill(ArmilColors.accentSoft)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                            .strokeBorder(ArmilColors.accent.opacity(0.3), lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isReadOnly)
+            // 3. Quick Dispatch & Chain Controls (clean sibling controls, zero card nesting)
+            if isEnabled {
+                VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                    Text(appState.t("快捷调度与流控", "Quick Dispatch & Flow"))
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textSecondary)
 
-                            Button {
-                                Task { await appState.dispatchDelegation(session: session, strategy: .dualReview) }
-                            } label: {
-                                Text(appState.t("补派双引擎复核", "Dispatch Dual Review"))
-                                    .font(ArmilTypography.bodyMedium)
-                                    .foregroundStyle(ArmilColors.accent)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                            .fill(ArmilColors.accentSoft)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                            .strokeBorder(ArmilColors.accent.opacity(0.3), lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isReadOnly)
-                        }
-                    }
-
-                    // Pause/Resume Auto-Reflow + Extend Limit
                     HStack(spacing: ArmilSpacing.xs) {
                         Button {
+                            ArmilHaptics.tap()
+                            Task { await appState.dispatchDelegation(session: session, strategy: .verify) }
+                        } label: {
+                            Text(appState.t("补派兜底校验", "Dispatch Verify"))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(ArmilColors.accent)
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.accentSoft)
+                                )
+                        }
+                        .buttonStyle(.armilPress)
+                        .disabled(isReadOnly)
+
+                        Button {
+                            ArmilHaptics.tap()
+                            Task { await appState.dispatchDelegation(session: session, strategy: .dualReview) }
+                        } label: {
+                            Text(appState.t("补派双引擎复核", "Dual Review"))
+                                .font(ArmilTypography.bodyMedium)
+                                .foregroundStyle(ArmilColors.accent)
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.accentSoft)
+                                )
+                        }
+                        .buttonStyle(.armilPress)
+                        .disabled(isReadOnly)
+                    }
+
+                    HStack(spacing: ArmilSpacing.xs) {
+                        Button {
+                            ArmilHaptics.tap()
                             Task { await appState.setCollaborationPaused(session: session, paused: !isPaused) }
                         } label: {
                             Text(isPaused
@@ -789,185 +856,42 @@ public struct ControlsSheet: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(minHeight: ArmilSpacing.minTouchTarget)
                                 .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .fill(ArmilColors.canvas)
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.surface)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                                         .strokeBorder(ArmilColors.border, lineWidth: 1)
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.armilPress)
                         .disabled(isReadOnly)
 
                         Button {
+                            ArmilHaptics.tap()
                             Task { await appState.extendCollaborationLimit(session: session) }
                         } label: {
                             Text(limitReached
-                                 ? appState.t("已达上限 · 追加额度", "Limit Reached · Extend")
-                                 : appState.t("追加额度", "Extend Limit"))
+                                 ? appState.t("已达上限 · 追加额度", "Limit · Extend")
+                                 : appState.t("追加委派额度", "Extend Quota"))
                                 .font(ArmilTypography.bodyMedium)
                                 .foregroundStyle(limitReached ? ArmilColors.onAccent : ArmilColors.textPrimary)
                                 .frame(maxWidth: .infinity)
                                 .frame(minHeight: ArmilSpacing.minTouchTarget)
                                 .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .fill(limitReached ? ArmilColors.accent : ArmilColors.canvas)
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(limitReached ? ArmilColors.accent : ArmilColors.surface)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                                         .strokeBorder(limitReached ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.armilPress)
                         .disabled(isReadOnly)
                     }
                 }
-
-                // 5. Pending Delegation Approvals summary
-                if !pendingApprovals.isEmpty {
-                    Rectangle()
-                        .fill(ArmilColors.border)
-                        .frame(height: 1)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(appState.t("子任务待审批（\(pendingApprovals.count)）", "Pending Subtask Approvals (\(pendingApprovals.count))"))
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.stop)
-
-                        ForEach(pendingApprovals) { approval in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: ArmilSpacing.xs) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            if let childId = approval.agentId {
-                                                let childAgent = appState.agentDescriptor(for: childId)
-                                                AgentBrandIconView(
-                                                    agent: childAgent,
-                                                    fallbackAgentId: approval.engine ?? childId,
-                                                    size: 12,
-                                                    color: ArmilColors.textSecondary
-                                                )
-                                            }
-                                            Text(approval.toolName)
-                                                .font(ArmilTypography.code)
-                                                .foregroundStyle(ArmilColors.textPrimary)
-                                        }
-                                        if let detail = approval.command ?? approval.summary {
-                                            Text(detail)
-                                                .font(ArmilTypography.body)
-                                                .foregroundStyle(ArmilColors.textSecondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if approval.asPendingQuestion != nil {
-                                        Text(appState.t("请返回对话作答", "Reply in Chat"))
-                                            .font(ArmilTypography.body)
-                                            .foregroundStyle(ArmilColors.textSecondary)
-                                    } else {
-                                        Button(appState.t("拒绝", "Deny")) {
-                                            Task { await appState.denyDelegationTool(session: session, approval: approval, reason: nil) }
-                                        }
-                                        .font(ArmilTypography.bodyMedium)
-                                        .foregroundStyle(ArmilColors.stop)
-                                        .padding(.horizontal, 10)
-                                        .frame(minHeight: 34)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                                .fill(ArmilColors.stopSoft)
-                                        )
-                                        .buttonStyle(.plain)
-                                        .disabled(isReadOnly)
-
-                                        Button(appState.t("批准", "Approve")) {
-                                            Task { await appState.approveDelegationTool(session: session, approval: approval) }
-                                        }
-                                        .font(ArmilTypography.bodyMedium)
-                                        .foregroundStyle(ArmilColors.onAccent)
-                                        .padding(.horizontal, 10)
-                                        .frame(minHeight: 34)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                                .fill(ArmilColors.accent)
-                                        )
-                                        .buttonStyle(.plain)
-                                        .disabled(isReadOnly)
-                                    }
-                                }
-
-                                if !approval.safetyHits.isEmpty {
-                                    HStack(spacing: 4) {
-                                        ForEach(Array(approval.safetyHits.prefix(2).enumerated()), id: \.offset) { _, hit in
-                                            ArmilTag(hit.label.isEmpty ? hit.code : hit.label, tone: .stop)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(ArmilSpacing.xs)
-                            .background(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .fill(ArmilColors.canvas)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .strokeBorder(ArmilColors.stop.opacity(0.35), lineWidth: 1)
-                            )
-                        }
-                    }
-                }
-
-                // 6. Active & Recent Delegations List
-                if !delegations.isEmpty {
-                    Rectangle()
-                        .fill(ArmilColors.border)
-                        .frame(height: 1)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(appState.t("协作子任务（\(delegations.count)）", "Subtasks (\(delegations.count))"))
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.textSecondary)
-
-                        ForEach(delegations) { item in
-                            controlsSubtaskRow(session: session, item: item, isReadOnly: isReadOnly)
-                        }
-                    }
-                }
-                // 7. Primary Agent Collaboration Channel Footer (`capabilities.collaboration.asParent`)
-                if let parentChannel {
-                    Rectangle()
-                        .fill(ArmilColors.border)
-                        .frame(height: 1)
-                    HStack(spacing: 6) {
-                        AgentBrandIconView(
-                            agent: agent,
-                            fallbackAgentId: session.agentId,
-                            size: 13,
-                            color: ArmilColors.textSecondary
-                        )
-                        Text(appState.t(
-                            "主控协作通道：\(parentChannel.displayTitle(language: appState.language))",
-                            "Parent channel: \(parentChannel.displayTitle(language: appState.language))"
-                        ))
-                        .font(ArmilTypography.body)
-                        .foregroundStyle(ArmilColors.textSecondary)
-                        Spacer()
-                        if let tier = agent?.resolvedSafetyTier ?? appState.engineStatus(for: session.agentId)?.safetyTier {
-                            ArmilTag(tier.badgeTitle(language: appState.language), tone: .neutral)
-                        }
-                    }
-                }
             }
-            .padding(ArmilSpacing.sm)
-            .frame(minHeight: ArmilSpacing.minTouchTarget)
-            .background(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .fill(ArmilColors.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .strokeBorder(ArmilColors.border, lineWidth: 1)
-            )
         }
     }
 
@@ -1049,10 +973,6 @@ public struct ControlsSheet: View {
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .fill(isSelected ? ArmilColors.accent : ArmilColors.canvas)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
-                            )
                     }
                     .buttonStyle(.plain)
                     .disabled(isReadOnly)
@@ -1073,15 +993,17 @@ public struct ControlsSheet: View {
                                 .font(ArmilTypography.bodyMedium)
                                 .foregroundStyle(isSelected ? ArmilColors.accent : ArmilColors.textSecondary)
                                 .frame(maxWidth: .infinity)
-                                .frame(minHeight: 38)
+                                .frame(minHeight: ArmilSpacing.minTouchTarget)
                                 .background(
                                     RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                         .fill(isSelected ? ArmilColors.accentSoft : ArmilColors.canvas)
                                 )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
-                                )
+                                .overlay {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                            .strokeBorder(ArmilColors.accent, lineWidth: 1)
+                                    }
+                                }
                         }
                         .buttonStyle(.plain)
                         .disabled(isReadOnly)
@@ -1118,14 +1040,10 @@ public struct ControlsSheet: View {
                             .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
-                            .frame(minHeight: 38)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
                             .background(
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .fill(isSelected ? ArmilColors.accent : ArmilColors.canvas)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -1181,14 +1099,10 @@ public struct ControlsSheet: View {
                         Image(systemName: "minus")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(ArmilColors.textPrimary)
-                            .frame(width: 38, height: 38)
+                            .frame(width: ArmilSpacing.minTouchTarget, height: ArmilSpacing.minTouchTarget)
                             .background(
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .fill(ArmilColors.canvas)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -1208,14 +1122,10 @@ public struct ControlsSheet: View {
                         Image(systemName: "plus")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(ArmilColors.textPrimary)
-                            .frame(width: 38, height: 38)
+                            .frame(width: ArmilSpacing.minTouchTarget, height: ArmilSpacing.minTouchTarget)
                             .background(
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .fill(ArmilColors.canvas)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -1230,160 +1140,6 @@ public struct ControlsSheet: View {
             .font(ArmilTypography.body)
             .foregroundStyle(ArmilColors.textSecondary)
         }
-    }
-
-    private func controlsSubtaskRow(
-        session: CockpitSession,
-        item: CollaborationDelegation,
-        isReadOnly: Bool
-    ) -> some View {
-        let statusTone: ArmilTag.Tone = {
-            if item.status.lowercased() == "failed" || item.status.lowercased() == "stop_unconfirmed" || item.faultKind != nil {
-                return .stop
-            }
-            if item.isActive || item.task?.isUserOwned == true || item.startApprovalStatus == "pending" || !(item.task?.hold?.isEmpty ?? true) {
-                return .accent
-            }
-            return .neutral
-        }()
-
-        return HStack(alignment: .top, spacing: ArmilSpacing.xs) {
-            Button {
-                inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: item.id)
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        ArmilTag(item.v3StatusTitle(language: appState.language), tone: statusTone)
-                        if let agentId = item.agentId, !agentId.isEmpty {
-                            let childAgent = appState.agentDescriptor(for: agentId)
-                            let childTier = childAgent?.resolvedSafetyTier
-                                ?? item.engine.flatMap { appState.engineStatus(for: $0)?.safetyTier }
-                            HStack(spacing: 4) {
-                                AgentBrandIconView(
-                                    agent: childAgent,
-                                    fallbackAgentId: item.engine ?? agentId,
-                                    size: 12,
-                                    color: ArmilColors.textSecondary
-                                )
-                                Text(childAgent?.preferredDisplayName ?? agentId)
-                                    .font(ArmilTypography.code)
-                                    .foregroundStyle(ArmilColors.textSecondary)
-                            }
-                            if let childTier {
-                                ArmilTag(childTier.badgeTitle(language: appState.language), tone: .neutral)
-                            }
-                        }
-                    }
-                    Text(item.title)
-                        .font(ArmilTypography.body)
-                        .foregroundStyle(ArmilColors.textPrimary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    if item.isV3 || item.execution != nil {
-                        Text(CollaborationV3Formatter.modelSummary(for: item, language: appState.language))
-                            .font(ArmilTypography.code)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .lineLimit(1)
-                        Text("\(CollaborationV3Formatter.routeSummary(for: item, language: appState.language)) · \(CollaborationV3Formatter.attemptUsageText(for: item, language: appState.language))")
-                            .font(ArmilTypography.code)
-                            .monospacedDigit()
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .lineLimit(2)
-                    }
-
-                    if let fault = item.faultKind ?? item.task?.lastFault {
-                        ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
-                    }
-
-                    if let hold = item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines), !hold.isEmpty {
-                        Text(appState.t("挂起待处理：\(hold)", "Hold: \(hold)"))
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.stop)
-                            .lineLimit(2)
-                    } else if let summary = item.summary, !summary.isEmpty, summary != item.title {
-                        Text(ArmilMarkdownParser.plainSummary(summary))
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-
-            VStack(alignment: .trailing, spacing: 4) {
-                Button {
-                    inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: item.id)
-                } label: {
-                    Text(appState.t("透视 ›", "Inspect ›"))
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.accent)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                .fill(ArmilColors.accentSoft)
-                        )
-                }
-                .buttonStyle(.plain)
-
-                if item.isV3 && item.startApprovalStatus == "pending" {
-                    HStack(spacing: 4) {
-                        Button(appState.t("拒", "Deny")) {
-                            Task { _ = await appState.controlDelegation(session: session, delegation: item, action: .deny) }
-                        }
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.stop)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                .fill(ArmilColors.stopSoft)
-                        )
-                        .buttonStyle(.plain)
-                        .disabled(isReadOnly)
-
-                        Button(appState.t("准", "OK")) {
-                            Task { _ = await appState.controlDelegation(session: session, delegation: item, action: .approve) }
-                        }
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.onAccent)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                .fill(ArmilColors.accent)
-                        )
-                        .buttonStyle(.plain)
-                        .disabled(isReadOnly)
-                    }
-                } else if item.isActive {
-                    Button(appState.t("取消", "Cancel")) {
-                        Task { await appState.cancelDelegation(session: session, delegationId: item.id) }
-                    }
-                    .font(ArmilTypography.bodyMedium)
-                    .foregroundStyle(ArmilColors.stop)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                            .fill(ArmilColors.stopSoft)
-                    )
-                    .buttonStyle(.plain)
-                    .disabled(isReadOnly)
-                }
-            }
-        }
-        .padding(ArmilSpacing.xs)
-        .background(
-            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                .fill(ArmilColors.canvas)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                .strokeBorder(ArmilColors.border, lineWidth: 1)
-        )
     }
 
     @ViewBuilder
@@ -1421,17 +1177,13 @@ public struct ControlsSheet: View {
                                 }
                             }
                             .padding(.horizontal, ArmilSpacing.sm)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
                             .background(
                                 Capsule()
                                     .fill(ArmilColors.canvas)
                             )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.armilPress)
                         .disabled(isReadOnly)
                     }
                 }

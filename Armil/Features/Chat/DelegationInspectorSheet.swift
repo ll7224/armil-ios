@@ -2,16 +2,44 @@
 import SwiftUI
 
 /// Collaboration 3.0 Subtask Inspector & Intervention Sheet (§4.1, §5.2, §7.2):
-/// - History tab: Chain execution summary, first-vs-current comparison, attempt execution facts
-///   (requested vs engine-reported model, route tagged "上游未确认", usage strictly "未知" when absent, never 0),
-///   fault classification (`403 client_not_allowed` never shown as credential expired), and findings.
-/// - Basis tab: Collaboration origin, intent, expected outcome, locks, protection tier, and control audit log
-///   (`mobile:*` displayed as "你（移动端）").
-/// - Chat tab: Child session transcript + versioned supplementary input (`clientMessageId` + `{ revision, runNo, attemptNo }`)
-///   supporting multi-turn follow-up while `task.owner == "user"` on `completed` / `needs_clarification`.
-/// - Unified Intervention Bar via `POST /api/v1/delegations/:id/control` (`approve`, `deny`, `takeover`, `handback`,
-///   `return`, `stop-relay`, `cancel`, `waive`, `reassign` from read-only `GET /api/v1/collaboration/routes`).
+/// - Wraps `DelegationInspectorContent` in a standalone modal `NavigationStack` when opened from
+///   Focus Queue or `ChatInlineActionDock`.
+/// - `SubtasksOverviewSheet` pushes `DelegationInspectorContent` directly onto its own `NavigationStack`
+///   for native edge-swipe back navigation without double-sheet dismissal races.
 public struct DelegationInspectorSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    public let workItemId: String
+    public let delegationId: String
+
+    public init(workItemId: String, delegationId: String) {
+        self.workItemId = workItemId
+        self.delegationId = delegationId
+    }
+
+    public var body: some View {
+        NavigationStack {
+            DelegationInspectorContent(
+                workItemId: workItemId,
+                delegationId: delegationId,
+                showCloseButton: true,
+                onClose: { dismiss() }
+            )
+            .environment(appState)
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+/// Core Subtask Inspector screen (usable both pushed inside `SubtasksOverviewSheet` and standalone via `DelegationInspectorSheet`):
+/// - Compact 2-line header (single status tag + quiet metadata strip); fault & hold banners scroll naturally with content.
+/// - Native iOS segmented tab bar (`执行历史` / `决策与审计` / `子会话`).
+/// - Structured key-value execution facts (requested vs engine-reported model, route tagged "上游未确认",
+///   usage strictly "未知" when absent, never 0, and `403 client_not_allowed` never shown as credential expired).
+/// - Clean bottom intervention bar + native `Menu` + dedicated sheets for Reassign, Return, and Waive (zero inline tray pile-ups).
+public struct DelegationInspectorContent: View {
     public enum Tab: String, CaseIterable, Identifiable {
         case history
         case basis
@@ -21,29 +49,35 @@ public struct DelegationInspectorSheet: View {
     }
 
     @Environment(AppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
 
     public let workItemId: String
     public let delegationId: String
+    public let showCloseButton: Bool
+    public let onClose: (() -> Void)?
 
     @State private var selectedTab: Tab = .history
     @State private var isLoadingDetail: Bool = false
     @State private var showComparison: Bool = false
-    @State private var showMoreActions: Bool = false
-    @State private var showReassignPicker: Bool = false
-    @State private var isLoadingRoutes: Bool = false
-    @State private var showWaiveForm: Bool = false
-    @State private var waiveReason: String = ""
-    @State private var showReturnConfirm: Bool = false
+    @State private var showReassignSheet: Bool = false
+    @State private var showWaiveSheet: Bool = false
+    @State private var showReturnSheet: Bool = false
+    @State private var showCancelConfirm: Bool = false
 
     // Child supplementary input state (reuses `clientMessageId` across retries for idempotency)
     @State private var supplementText: String = ""
     @State private var pendingClientMessageId: String = UUID().uuidString
     @State private var isSendingSupplement: Bool = false
 
-    public init(workItemId: String, delegationId: String) {
+    public init(
+        workItemId: String,
+        delegationId: String,
+        showCloseButton: Bool = false,
+        onClose: (() -> Void)? = nil
+    ) {
         self.workItemId = workItemId
         self.delegationId = delegationId
+        self.showCloseButton = showCloseButton
+        self.onClose = onClose
     }
 
     private var parentSession: CockpitSession? {
@@ -82,87 +116,147 @@ public struct DelegationInspectorSheet: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            ZStack {
-                ArmilColors.canvas.ignoresSafeArea()
+        ZStack {
+            ArmilColors.canvas.ignoresSafeArea()
 
-                if let session = parentSession, let delegation = currentDelegation {
-                    VStack(spacing: 0) {
-                        if let notice = appState.transientStatusNotice {
-                            ArmilAlertBanner(message: notice, actionTitle: appState.t("关闭", "Dismiss"), isStopTone: false) {
-                                appState.transientStatusNotice = nil
+            if let session = parentSession, let delegation = currentDelegation {
+                VStack(spacing: 0) {
+                    if let notice = appState.transientStatusNotice {
+                        ArmilAlertBanner(message: notice, actionTitle: appState.t("关闭", "Dismiss"), isStopTone: false) {
+                            appState.transientStatusNotice = nil
+                        }
+                    }
+
+                    // Compact 2-line header + Native iOS Segmented Control
+                    inspectorHeader(delegation: delegation)
+
+                    Picker("", selection: $selectedTab) {
+                        Text(appState.t("执行历史", "History")).tag(Tab.history)
+                        Text(appState.t("决策与审计", "Basis & Log")).tag(Tab.basis)
+                        Text(appState.t("子会话", "Child Chat")).tag(Tab.chat)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, ArmilSpacing.md)
+                    .padding(.bottom, ArmilSpacing.sm)
+
+                    Rectangle()
+                        .fill(ArmilColors.border)
+                        .frame(height: 1)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: ArmilSpacing.md) {
+                            // Fault & Hold callouts live inside the scroll view so the fixed header stays lean
+                            topScrollAlerts(delegation: delegation)
+
+                            switch selectedTab {
+                            case .history:
+                                historyTabContent(session: session, delegation: delegation)
+                            case .basis:
+                                basisTabContent(delegation: delegation)
+                            case .chat:
+                                childChatTabContent(delegation: delegation)
                             }
                         }
-
-                        inspectorHeader(delegation: delegation)
-                        tabSelectorBar()
-
-                        Divider().overlay(ArmilColors.border)
-
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: ArmilSpacing.md) {
-                                switch selectedTab {
-                                case .history:
-                                    historyTabContent(session: session, delegation: delegation)
-                                case .basis:
-                                    basisTabContent(delegation: delegation)
-                                case .chat:
-                                    childChatTabContent(delegation: delegation)
-                                }
-                            }
-                            .padding(.horizontal, ArmilSpacing.md)
-                            .padding(.vertical, ArmilSpacing.md)
-                        }
-
-                        if selectedTab == .chat, CollaborationV3Policy.canSupplementChildInput(delegation: delegation), !isReadOnly {
-                            childSupplementComposer(session: session, delegation: delegation)
-                        }
-
-                        if delegation.isV3, !isReadOnly {
-                            interventionFooter(session: session, delegation: delegation)
-                        }
+                        .padding(.horizontal, ArmilSpacing.md)
+                        .padding(.vertical, ArmilSpacing.md)
                     }
-                } else if isLoadingDetail {
-                    VStack(spacing: ArmilSpacing.sm) {
-                        ProgressView()
-                        Text(appState.t("正在加载协作子任务详情…", "Loading subtask details…"))
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
+                    .refreshable {
+                        await reloadAll()
                     }
-                } else {
-                    VStack(spacing: ArmilSpacing.sm) {
-                        Text(appState.t("未找到该协作子任务。", "Subtask not found."))
-                            .font(ArmilTypography.bodyLg)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                        Button(appState.t("刷新", "Refresh")) {
-                            Task { await reloadAll() }
-                        }
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.accent)
+
+                    let showV3Footer = delegation.isV3 && !isReadOnly
+                    let showV2CancelFooter = !delegation.isV3 && delegation.isActive && !isReadOnly
+                    let showSupplementBar = selectedTab == .chat
+                        && CollaborationV3Policy.canSupplementChildInput(delegation: delegation)
+                        && !isReadOnly
+
+                    if showSupplementBar {
+                        childSupplementComposer(
+                            session: session,
+                            delegation: delegation,
+                            isBottomMost: !showV3Footer && !showV2CancelFooter
+                        )
+                    }
+
+                    if showV3Footer {
+                        interventionFooter(session: session, delegation: delegation)
+                    } else if showV2CancelFooter {
+                        legacyV2Footer(session: session, delegation: delegation)
                     }
                 }
-            }
-            .navigationTitle(appState.t("子任务透视", "Subtask Inspector"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(appState.t("关闭", "Close")) { dismiss() }
-                        .font(ArmilTypography.bodyMedium)
+                .sheet(isPresented: $showReassignSheet) {
+                    if let task = delegation.task {
+                        DelegationReassignSheet(
+                            session: session,
+                            delegation: delegation,
+                            task: task
+                        )
+                        .environment(appState)
+                    }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
+                .sheet(isPresented: $showWaiveSheet) {
+                    DelegationWaiveSheet(session: session, delegation: delegation)
+                        .environment(appState)
+                }
+                .sheet(isPresented: $showReturnSheet) {
+                    DelegationReturnSheet(session: session, delegation: delegation)
+                        .environment(appState)
+                }
+                .confirmationDialog(
+                    appState.t("确认终止该协作子任务？", "Cancel this subtask?"),
+                    isPresented: $showCancelConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button(appState.t("终止子任务", "Cancel Subtask"), role: .destructive) {
+                        Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .cancel) }
+                    }
+                    Button(appState.t("取消", "Dismiss"), role: .cancel) {}
+                } message: {
+                    Text(appState.t("终止后当前执行轮次将停止，并记录到干预审计日志。", "The active run will stop and be recorded in the audit log."))
+                }
+            } else if isLoadingDetail {
+                VStack(spacing: ArmilSpacing.sm) {
+                    ProgressView()
+                    Text(appState.t("正在加载协作子任务详情…", "Loading subtask details…"))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+            } else {
+                VStack(spacing: ArmilSpacing.sm) {
+                    Text(appState.t("未找到该协作子任务。", "Subtask not found."))
+                        .font(ArmilTypography.bodyLg)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                    Button(appState.t("刷新", "Refresh")) {
                         Task { await reloadAll() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
                     }
-                    .disabled(isLoadingDetail)
-                    .accessibilityLabel(appState.t("刷新详情", "Refresh details"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.accent)
+                    .frame(minHeight: ArmilSpacing.minTouchTarget)
                 }
             }
-            .task {
-                await reloadAll()
+        }
+        .navigationTitle(appState.t("子任务透视", "Subtask Inspector"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if showCloseButton, let onClose {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(appState.t("关闭", "Close")) { onClose() }
+                        .font(ArmilTypography.bodyMedium)
+                }
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await reloadAll() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(isLoadingDetail)
+                .accessibilityLabel(appState.t("刷新详情", "Refresh details"))
+            }
+        }
+        .task {
+            await reloadAll()
         }
     }
 
@@ -175,118 +269,134 @@ public struct DelegationInspectorSheet: View {
         }
     }
 
-    // MARK: - Header & Tab Switcher
+    // MARK: - Compact Header (Zero Horizontal Tag Collision)
 
     private func inspectorHeader(delegation: CollaborationDelegation) -> some View {
         let childAgent = delegation.agentId.flatMap { appState.agentDescriptor(for: $0) }
-        let agentName = childAgent?.preferredDisplayName ?? delegation.task?.route?.name ?? delegation.agentId ?? delegation.engine ?? "Agent"
+        let agentName = childAgent?.preferredDisplayName
+            ?? delegation.task?.route?.name
+            ?? delegation.agentId
+            ?? delegation.engine
+            ?? "Agent"
         let statusText = delegation.v3StatusTitle(language: appState.language)
         let statusTone: ArmilTag.Tone = {
-            if delegation.status.lowercased() == "stop_unconfirmed" || delegation.status.lowercased() == "failed" || delegation.faultKind != nil {
+            let lower = delegation.status.lowercased()
+            if lower == "stop_unconfirmed" || lower == "failed" || delegation.faultKind != nil || !(delegation.readonlyBreachFiles?.isEmpty ?? true) {
                 return .stop
             }
-            if delegation.task?.isUserOwned == true || delegation.isActive || delegation.startApprovalStatus == "pending" || !(delegation.task?.hold?.isEmpty ?? true) {
+            if delegation.startApprovalStatus == "pending" || !(delegation.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                return .stop
+            }
+            if delegation.task?.isUserOwned == true || delegation.isActive {
                 return .accent
             }
             return .neutral
         }()
-        let modeText = delegation.mode == "write"
-            ? appState.t("可写", "Write")
-            : appState.t("只读", "Readonly")
+        let permMode = CollaborationV3Policy.resolvedPermissionMode(delegation: delegation)
+        let modeText = permMode.shortLabel(language: appState.language)
 
-        return VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 6) {
+            // Line 1: Agent identity + single primary status badge
+            HStack(spacing: ArmilSpacing.xs) {
                 AgentBrandIconView(
                     agent: childAgent,
                     fallbackAgentId: delegation.engine ?? delegation.agentId ?? "",
-                    size: 15,
+                    size: 16,
                     color: ArmilColors.textPrimary
                 )
                 Text(agentName)
                     .font(ArmilTypography.bodyLgMedium)
                     .foregroundStyle(ArmilColors.textPrimary)
                     .lineLimit(1)
+                Spacer(minLength: ArmilSpacing.xs)
                 ArmilTag(statusText, tone: statusTone)
-                ArmilTag(modeText, tone: delegation.mode == "write" ? .stop : .neutral)
-                if let route = delegation.task?.route {
-                    ArmilTag(route.tierBadgeTitle(language: appState.language), tone: .neutral)
-                }
-                Spacer(minLength: 0)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
+            // Line 2: Subtask title
             Text(delegation.title)
                 .font(ArmilTypography.bodyLg)
                 .foregroundStyle(ArmilColors.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(2)
 
-            if let fault = delegation.faultKind ?? delegation.task?.lastFault {
-                HStack(spacing: 6) {
-                    ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
-                    if fault == .clientNotAllowed {
-                        Text(appState.t("渠道拒绝当前客户端，并非账号凭据失效", "Channel rejected client — not an auth expiry"))
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
+            // Line 3: Quiet metadata strip (mode · tier · version) — no competing boxes
+            HStack(spacing: 6) {
+                Text(modeText)
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(permMode == .write ? ArmilColors.stop : ArmilColors.textSecondary)
 
-            if let hold = delegation.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines), !hold.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "pause.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ArmilColors.stop)
-                        .padding(.top, 2)
-                    Text(appState.t("挂起待确认：\(hold)", "On hold: \(hold)"))
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.stop)
-                        .fixedSize(horizontal: false, vertical: true)
+                if let route = delegation.task?.route {
+                    Text("·")
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                    Text(route.tierBadgeTitle(language: appState.language))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
                 }
-                .padding(ArmilSpacing.xs)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                        .fill(ArmilColors.stopSoft)
-                )
+
+                if let task = delegation.task {
+                    Text("·")
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                    Text("v\(task.revision) · #\(task.attemptNo)")
+                        .font(ArmilTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, ArmilSpacing.md)
         .padding(.top, ArmilSpacing.sm)
-        .padding(.bottom, ArmilSpacing.xs)
+        .padding(.bottom, ArmilSpacing.sm)
     }
 
-    private func tabSelectorBar() -> some View {
-        HStack(spacing: 6) {
-            tabPill(.history, title: appState.t("执行历史", "History"))
-            tabPill(.basis, title: appState.t("决策与审计", "Basis & Log"))
-            tabPill(.chat, title: appState.t("子会话", "Child Chat"))
-        }
-        .padding(.horizontal, ArmilSpacing.md)
-        .padding(.bottom, ArmilSpacing.xs)
-    }
-
-    private func tabPill(_ tab: Tab, title: String) -> some View {
-        let isSelected = selectedTab == tab
-        return Button {
-            withAnimation(.easeOut(duration: 0.14)) {
-                selectedTab = tab
+    @ViewBuilder
+    private func topScrollAlerts(delegation: CollaborationDelegation) -> some View {
+        if let fault = delegation.faultKind ?? delegation.task?.lastFault {
+            VStack(alignment: .leading, spacing: 4) {
+                ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
+                if fault == .clientNotAllowed {
+                    Text(appState.t("渠道拒绝当前客户端，并非账号凭据失效。", "Channel rejected this client — not an auth expiry."))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-        } label: {
-            Text(title)
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(isSelected ? ArmilColors.onAccent : ArmilColors.textPrimary)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 38)
-                .background(
-                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                        .fill(isSelected ? ArmilColors.accent : ArmilColors.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                        .strokeBorder(isSelected ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
-                )
+            .padding(ArmilSpacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .fill(ArmilColors.stopSoft)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .strokeBorder(ArmilColors.stop.opacity(0.3), lineWidth: 1)
+            )
         }
-        .buttonStyle(.plain)
+
+        if let hold = delegation.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines), !hold.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(ArmilColors.stop)
+                    .padding(.top, 2)
+                Text(appState.t("挂起待确认：\(hold)", "On hold: \(hold)"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.stop)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(ArmilSpacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .fill(ArmilColors.stopSoft)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .strokeBorder(ArmilColors.stop.opacity(0.3), lineWidth: 1)
+            )
+        }
     }
 
     // MARK: - Tab 1: Execution History
@@ -297,30 +407,13 @@ public struct DelegationInspectorSheet: View {
         let summary = detail?.chainSummary ?? session.collaboration?.activeChainSummary
 
         if let summary {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(appState.t("协作链统计", "Chain Execution Summary"))
-                    .font(ArmilTypography.bodyMedium)
-                    .foregroundStyle(ArmilColors.textSecondary)
-                Text(CollaborationV3Formatter.chainHeaderText(
+            CollaborationMetricsStrip(
+                items: CollaborationV3Formatter.chainMetrics(
                     summary: summary,
                     activeRecoveries: delegation.task?.recoveries,
                     maxRecoveries: session.collaboration?.policy.effectiveMaxRecoveries,
                     language: appState.language
-                ))
-                .font(ArmilTypography.code)
-                .monospacedDigit()
-                .foregroundStyle(ArmilColors.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(ArmilSpacing.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .fill(ArmilColors.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                )
             )
         }
 
@@ -329,9 +422,16 @@ public struct DelegationInspectorSheet: View {
         }
 
         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            Text(appState.t("执行记录（\(attempts.count) 次）", "Attempts (\(attempts.count))"))
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.textSecondary)
+            HStack {
+                Text(appState.t("执行记录", "Attempts"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.textSecondary)
+                Text("\(attempts.count)")
+                    .font(ArmilTypography.code)
+                    .monospacedDigit()
+                    .foregroundStyle(ArmilColors.textSecondary)
+                Spacer()
+            }
 
             ForEach(Array(attempts.enumerated()), id: \.offset) { index, item in
                 attemptCard(item, index: index, isLatest: index == attempts.count - 1)
@@ -349,6 +449,7 @@ public struct DelegationInspectorSheet: View {
     private func firstVsCurrentCard(first: CollaborationDelegation, latest: CollaborationDelegation) -> some View {
         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
             Button {
+                ArmilHaptics.selection()
                 withAnimation(.easeOut(duration: 0.14)) {
                     showComparison.toggle()
                 }
@@ -362,26 +463,26 @@ public struct DelegationInspectorSheet: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(ArmilColors.textSecondary)
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if showComparison {
-                VStack(alignment: .leading, spacing: 6) {
-                    comparisonRow(
-                        label: appState.t("首次", "First"),
-                        model: CollaborationV3Formatter.modelSummary(for: first, language: appState.language),
-                        route: CollaborationV3Formatter.routeSummary(for: first, language: appState.language),
-                        usage: CollaborationV3Formatter.attemptUsageText(for: first, language: appState.language)
+                Rectangle().fill(ArmilColors.border).frame(height: 1)
+
+                VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                    comparisonBlock(
+                        title: appState.t("首次尝试", "First Attempt"),
+                        item: first
                     )
-                    Divider().overlay(ArmilColors.border)
-                    comparisonRow(
-                        label: appState.t("当前", "Current"),
-                        model: CollaborationV3Formatter.modelSummary(for: latest, language: appState.language),
-                        route: CollaborationV3Formatter.routeSummary(for: latest, language: appState.language),
-                        usage: CollaborationV3Formatter.attemptUsageText(for: latest, language: appState.language)
+                    Rectangle().fill(ArmilColors.border).frame(height: 1)
+                    comparisonBlock(
+                        title: appState.t("当前尝试", "Current Attempt"),
+                        item: latest
                     )
                 }
+                .padding(.top, 4)
             }
         }
         .padding(ArmilSpacing.sm)
@@ -395,21 +496,27 @@ public struct DelegationInspectorSheet: View {
         )
     }
 
-    private func comparisonRow(label: String, model: String, route: String, usage: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
+    private func comparisonBlock(title: String, item: CollaborationDelegation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
                 .font(ArmilTypography.bodyMedium)
                 .foregroundStyle(ArmilColors.accent)
-            Text(model)
-                .font(ArmilTypography.code)
-                .foregroundStyle(ArmilColors.textPrimary)
-            Text(route)
-                .font(ArmilTypography.body)
-                .foregroundStyle(ArmilColors.textSecondary)
-            Text(usage)
-                .font(ArmilTypography.code)
-                .monospacedDigit()
-                .foregroundStyle(ArmilColors.textSecondary)
+            CollaborationKeyValueList(rows: [
+                CollaborationMetaRow(
+                    label: appState.t("模型", "Model"),
+                    value: CollaborationV3Formatter.modelSummary(for: item, language: appState.language),
+                    isCode: true
+                ),
+                CollaborationMetaRow(
+                    label: appState.t("路由渠道", "Channel"),
+                    value: CollaborationV3Formatter.routeSummary(for: item, language: appState.language)
+                ),
+                CollaborationMetaRow(
+                    label: appState.t("执行用量", "Usage"),
+                    value: CollaborationV3Formatter.attemptUsageText(for: item, language: appState.language),
+                    isCode: true
+                )
+            ])
         }
     }
 
@@ -420,25 +527,47 @@ public struct DelegationInspectorSheet: View {
             }
             return appState.t("尝试 #\(index + 1)", "Attempt #\(index + 1)")
         }()
-        let modelLine = CollaborationV3Formatter.modelSummary(for: item, language: appState.language)
-        let routeLine = CollaborationV3Formatter.routeSummary(for: item, language: appState.language)
-        let usageLine = CollaborationV3Formatter.attemptUsageText(for: item, language: appState.language)
+        let tone: CollaborationBadgeTone = {
+            let lower = item.status.lowercased()
+            if item.faultKind != nil || lower == "failed" || lower == "stop_unconfirmed" {
+                return .stop
+            }
+            return item.isActive ? .accent : .neutral
+        }()
 
-        return VStack(alignment: .leading, spacing: 6) {
+        var rows: [CollaborationMetaRow] = [
+            CollaborationMetaRow(
+                label: appState.t("模型", "Model"),
+                value: CollaborationV3Formatter.modelSummary(for: item, language: appState.language),
+                isCode: true
+            ),
+            CollaborationMetaRow(
+                label: appState.t("路由渠道", "Channel"),
+                value: CollaborationV3Formatter.routeSummary(for: item, language: appState.language)
+            ),
+            CollaborationMetaRow(
+                label: appState.t("执行用量", "Usage"),
+                value: CollaborationV3Formatter.attemptUsageText(for: item, language: appState.language),
+                isCode: true
+            )
+        ]
+        if let actionNote = item.task?.lastAction, !actionNote.isEmpty {
+            rows.append(CollaborationMetaRow(label: appState.t("调度动作", "Action"), value: actionNote))
+        }
+
+        return VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
             HStack(spacing: 6) {
                 Text(runLabel)
                     .font(ArmilTypography.code)
                     .monospacedDigit()
-                    .foregroundStyle(ArmilColors.textSecondary)
+                    .foregroundStyle(ArmilColors.textPrimary)
                 if isLatest {
                     ArmilTag(appState.t("当前", "Current"), tone: .accent)
                 }
                 Spacer()
-                ArmilTag(
-                    item.v3StatusTitle(language: appState.language),
-                    tone: item.faultKind != nil || item.status.lowercased() == "failed" || item.status.lowercased() == "stop_unconfirmed"
-                        ? .stop
-                        : (item.isActive ? .accent : .neutral)
+                CollaborationStatusLabel(
+                    title: item.v3StatusTitle(language: appState.language),
+                    tone: tone
                 )
             }
 
@@ -446,29 +575,10 @@ public struct DelegationInspectorSheet: View {
                 ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(modelLine)
-                    .font(ArmilTypography.code)
-                    .foregroundStyle(ArmilColors.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(routeLine)
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(usageLine)
-                    .font(ArmilTypography.code)
-                    .monospacedDigit()
-                    .foregroundStyle(ArmilColors.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let actionNote = item.task?.lastAction, !actionNote.isEmpty {
-                Text(appState.t("调度动作：\(actionNote)", "Action: \(actionNote)"))
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textSecondary)
-            }
+            CollaborationKeyValueList(rows: rows)
 
             if let err = item.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                Rectangle().fill(ArmilColors.border).frame(height: 1)
                 Text(err)
                     .font(ArmilTypography.body)
                     .foregroundStyle(ArmilColors.stop)
@@ -476,19 +586,29 @@ public struct DelegationInspectorSheet: View {
             }
 
             if let conclusion = item.conclusion?.trimmingCharacters(in: .whitespacesAndNewlines), !conclusion.isEmpty {
-                Text(ArmilMarkdownParser.plainSummary(conclusion))
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textPrimary)
-                    .lineLimit(4)
+                Rectangle().fill(ArmilColors.border).frame(height: 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(appState.t("结论摘要", "Conclusion"))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                    Text(ArmilMarkdownParser.plainSummary(conclusion))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .lineLimit(4)
+                }
             }
 
             if let findings = item.task?.findings, !findings.isEmpty {
-                Divider().overlay(ArmilColors.border)
-                VStack(alignment: .leading, spacing: 4) {
+                Rectangle().fill(ArmilColors.border).frame(height: 1)
+                VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
                     Text(appState.t("主 Agent 处理记录（\(findings.count)）", "Findings (\(findings.count))"))
                         .font(ArmilTypography.bodyMedium)
                         .foregroundStyle(ArmilColors.textSecondary)
-                    ForEach(findings) { finding in
+
+                    ForEach(Array(findings.enumerated()), id: \.element.id) { fIdx, finding in
+                        if fIdx > 0 {
+                            Rectangle().fill(ArmilColors.border).frame(height: 1)
+                        }
                         findingRow(finding)
                     }
                 }
@@ -513,11 +633,11 @@ public struct DelegationInspectorSheet: View {
             default: return appState.t("待处理", "Pending")
             }
         }()
-        let tone: ArmilTag.Tone = finding.isSatisfied ? .accent : .neutral
+        let tone: CollaborationBadgeTone = finding.isSatisfied ? .accent : .neutral
 
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                ArmilTag(badge, tone: tone)
+                CollaborationStatusLabel(title: badge, tone: tone)
                 Text(finding.evidence)
                     .font(ArmilTypography.bodyMedium)
                     .foregroundStyle(ArmilColors.textPrimary)
@@ -527,80 +647,55 @@ public struct DelegationInspectorSheet: View {
                 Text(finding.reason)
                     .font(ArmilTypography.body)
                     .foregroundStyle(ArmilColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let verification = finding.verification, !verification.isEmpty {
                 Text(appState.t("验证：\(verification)", "Verification: \(verification)"))
                     .font(ArmilTypography.code)
                     .foregroundStyle(ArmilColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(ArmilSpacing.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                .fill(ArmilColors.canvas)
-        )
     }
 
     // MARK: - Tab 2: Decision Basis & Control Audit Log
 
     @ViewBuilder
     private func basisTabContent(delegation: CollaborationDelegation) -> some View {
-        VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            Text(appState.t("决策依据", "Decision Basis"))
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.textSecondary)
+        let rows = buildBasisRows(delegation: delegation)
 
-            VStack(alignment: .leading, spacing: 8) {
-                if let t = delegation.task {
-                    basisLine(appState.t("发起来源", "Origin"), CollaborationV3Formatter.originDisplayName(t.origin, language: appState.language))
-                    basisLine(appState.t("当前控制权", "Owner"), t.isUserOwned ? appState.t("由你接管", "User (Taken Over)") : appState.t("主 Agent / 自动协调", "Main Agent"))
-                    basisLine(appState.t("任务版本", "Version"), "v\(t.revision) · run \(t.runNo) · attempt #\(t.attemptNo)")
-                    basisLine(appState.t("自动接力", "Auto Relay"), t.relayStopped == true ? appState.t("已停止接力", "Stopped") : appState.t("启用（已恢复 \(t.recoveries) 次）", "Active (\(t.recoveries) recoveries)"))
-                    basisLine(appState.t("最低保护等级", "Min Protection"), "L\(t.minProtection)")
-                    if let locks = t.locks, !locks.isEmpty {
-                        let lockParts = [
-                            locks.agentId.map { "agent=\($0)" },
-                            locks.model.map { "model=\($0)" },
-                            locks.effort.map { "effort=\($0)" },
-                            locks.routeLabel.map { "route=\($0)" }
-                        ].compactMap { $0 }.joined(separator: " · ")
-                        basisLine(appState.t("锁定约束", "Locks"), lockParts)
-                    }
-                    if let intent = t.intent, !intent.isEmpty {
-                        basisLine(appState.t("委派意图", "Intent"), intent)
-                    }
-                    if let expected = t.expected, !expected.isEmpty {
-                        basisLine(appState.t("预期产出", "Expected"), expected)
-                    }
-                }
-                if let trigger = delegation.triggerReason, !trigger.isEmpty {
-                    basisLine(appState.t("触发原因", "Trigger"), trigger)
-                }
-                if let verification = delegation.readonlyVerification {
-                    basisLine(appState.t("只读核验", "Readonly Check"), verification)
-                }
-                if let breaches = delegation.readonlyBreachFiles, !breaches.isEmpty {
-                    basisLine(appState.t("越界改动", "Breach Files"), breaches.joined(separator: ", "), isStop: true)
-                }
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                Text(appState.t("决策依据", "Decision Basis"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.textSecondary)
+
+                CollaborationKeyValueList(rows: rows)
+                    .padding(ArmilSpacing.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                            .fill(ArmilColors.surface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                            .strokeBorder(ArmilColors.border, lineWidth: 1)
+                    )
             }
-            .padding(ArmilSpacing.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .fill(ArmilColors.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                    .strokeBorder(ArmilColors.border, lineWidth: 1)
-            )
         }
 
         let controls = detail?.controls ?? []
         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            Text(appState.t("干预操作记录（\(controls.count)）", "Control Audit Log (\(controls.count))"))
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.textSecondary)
+            HStack {
+                Text(appState.t("干预审计日志", "Control Audit Log"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.textSecondary)
+                Text("\(controls.count)")
+                    .font(ArmilTypography.code)
+                    .monospacedDigit()
+                    .foregroundStyle(ArmilColors.textSecondary)
+                Spacer()
+            }
 
             if controls.isEmpty {
                 Text(appState.t("暂无人工或自动干预记录。", "No control actions recorded yet."))
@@ -613,31 +708,98 @@ public struct DelegationInspectorSheet: View {
                             .fill(ArmilColors.surface)
                     )
             } else {
-                VStack(spacing: ArmilSpacing.xs) {
-                    ForEach(controls) { entry in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(controls.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(ArmilColors.border)
+                                .frame(height: 1)
+                                .padding(.vertical, ArmilSpacing.xs)
+                        }
                         controlLogRow(entry)
                     }
                 }
+                .padding(ArmilSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .fill(ArmilColors.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .strokeBorder(ArmilColors.border, lineWidth: 1)
+                )
             }
         }
     }
 
-    private func basisLine(_ label: String, _ value: String, isStop: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.textSecondary)
-            Text(value)
-                .font(ArmilTypography.body)
-                .foregroundStyle(isStop ? ArmilColors.stop : ArmilColors.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
+    private func buildBasisRows(delegation: CollaborationDelegation) -> [CollaborationMetaRow] {
+        var rows: [CollaborationMetaRow] = []
+        if let t = delegation.task {
+            rows.append(CollaborationMetaRow(
+                label: appState.t("发起来源", "Origin"),
+                value: CollaborationV3Formatter.originDisplayName(t.origin, language: appState.language)
+            ))
+            rows.append(CollaborationMetaRow(
+                label: appState.t("当前控制权", "Owner"),
+                value: t.isUserOwned ? appState.t("由你接管", "User (Taken Over)") : appState.t("主 Agent / 自动协调", "Main Agent")
+            ))
+            rows.append(CollaborationMetaRow(
+                label: appState.t("任务版本", "Version"),
+                value: "v\(t.revision) · run \(t.runNo) · attempt #\(t.attemptNo)",
+                isCode: true
+            ))
+            rows.append(CollaborationMetaRow(
+                label: appState.t("自动接力", "Auto Relay"),
+                value: t.relayStopped == true
+                    ? appState.t("已停止接力", "Stopped")
+                    : appState.t("启用（已恢复 \(t.recoveries) 次）", "Active (\(t.recoveries) recoveries)")
+            ))
+            rows.append(CollaborationMetaRow(
+                label: appState.t("最低保护等级", "Min Protection"),
+                value: "L\(t.minProtection)",
+                isCode: true
+            ))
+            if let locks = t.locks, !locks.isEmpty {
+                let lockParts = [
+                    locks.agentId.map { "agent=\($0)" },
+                    locks.model.map { "model=\($0)" },
+                    locks.effort.map { "effort=\($0)" },
+                    locks.routeLabel.map { "route=\($0)" }
+                ].compactMap { $0 }.joined(separator: " · ")
+                rows.append(CollaborationMetaRow(label: appState.t("锁定约束", "Locks"), value: lockParts, isCode: true))
+            }
+            if let intent = t.intent, !intent.isEmpty {
+                rows.append(CollaborationMetaRow(label: appState.t("委派意图", "Intent"), value: intent))
+            }
+            if let expected = t.expected, !expected.isEmpty {
+                rows.append(CollaborationMetaRow(label: appState.t("预期产出", "Expected"), value: expected))
+            }
         }
+        if let trigger = delegation.triggerReason, !trigger.isEmpty {
+            rows.append(CollaborationMetaRow(label: appState.t("触发原因", "Trigger"), value: trigger))
+        }
+        if let verification = delegation.readonlyVerification {
+            rows.append(CollaborationMetaRow(label: appState.t("只读核验", "Readonly Check"), value: verification, isCode: true))
+        }
+        if let breaches = delegation.readonlyBreachFiles, !breaches.isEmpty {
+            rows.append(CollaborationMetaRow(
+                label: appState.t("越界改动", "Breach Files"),
+                value: breaches.joined(separator: ", "),
+                isCode: true,
+                isStop: true
+            ))
+        }
+        return rows
     }
 
     private func controlLogRow(_ entry: DelegationControlLogEntry) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                ArmilTag(CollaborationV3Formatter.actorDisplayName(entry.actor, language: appState.language), tone: entry.actor.hasPrefix("mobile:") ? .accent : .neutral)
+                ArmilTag(
+                    CollaborationV3Formatter.actorDisplayName(entry.actor, language: appState.language),
+                    tone: entry.actor.hasPrefix("mobile:") ? .accent : .neutral
+                )
                 Text(entry.command.action.displayTitle(language: appState.language))
                     .font(ArmilTypography.bodyMedium)
                     .foregroundStyle(ArmilColors.textPrimary)
@@ -651,21 +813,12 @@ public struct DelegationInspectorSheet: View {
                 Text(reason)
                     .font(ArmilTypography.body)
                     .foregroundStyle(ArmilColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(entry.at)
                 .font(ArmilTypography.code)
                 .foregroundStyle(ArmilColors.textSecondary)
         }
-        .padding(ArmilSpacing.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                .fill(ArmilColors.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                .strokeBorder(ArmilColors.border, lineWidth: 1)
-        )
     }
 
     // MARK: - Tab 3: Child Session Transcript & Versioned Supplementary Input
@@ -676,23 +829,23 @@ public struct DelegationInspectorSheet: View {
         let supplements = delegation.task?.supplements ?? []
 
         if delegation.task?.isUserOwned == true && (delegation.status.lowercased() == "completed" || delegation.status.lowercased() == "needs_clarification") {
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "hand.raised.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(ArmilColors.accent)
                     .padding(.top, 2)
                 Text(appState.t(
-                    "已由你接管且本轮已结束。可继续在下方追问补充；满意后点击底部「回传结果」或「交还继续」。",
-                    "Taken over & turn completed. Continue multi-turn follow-up below, or Return Result / Hand Back."
+                    "已由你接管且本轮已结束。可在下方继续追问；满意后点击底部「回传结果」或「交还继续」。",
+                    "Taken over & turn completed. Follow up below, or tap Return / Hand Back."
                 ))
                 .font(ArmilTypography.body)
                 .foregroundStyle(ArmilColors.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(ArmilSpacing.xs)
+            .padding(ArmilSpacing.sm)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                     .fill(ArmilColors.accentSoft)
             )
         }
@@ -735,20 +888,23 @@ public struct DelegationInspectorSheet: View {
                 Text(appState.t("子会话尚无对话记录。", "No child session turns yet."))
                     .font(ArmilTypography.body)
                     .foregroundStyle(ArmilColors.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, ArmilSpacing.lg)
             }
         } else {
             ForEach(turns) { turn in
-                childTurnCard(turn)
+                childTurnBlock(turn)
             }
         }
 
         if !supplements.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(appState.t("已提交补充指令（\(supplements.count)）", "Sent Supplements (\(supplements.count))"))
                     .font(ArmilTypography.bodyMedium)
                     .foregroundStyle(ArmilColors.textSecondary)
+
                 ForEach(supplements) { sup in
-                    HStack(alignment: .top, spacing: 6) {
+                    HStack(alignment: .top, spacing: 8) {
                         ArmilTag(appState.t("已送达", "Delivered"), tone: .accent)
                         Text(sup.text)
                             .font(ArmilTypography.body)
@@ -766,24 +922,32 @@ public struct DelegationInspectorSheet: View {
         }
     }
 
-    private func childTurnCard(_ turn: SessionTurn) -> some View {
+    private func childTurnBlock(_ turn: SessionTurn) -> some View {
         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            Text(appState.t("第 \(turn.round) 轮", "Round \(turn.round)"))
-                .font(ArmilTypography.code)
-                .monospacedDigit()
-                .foregroundStyle(ArmilColors.textSecondary)
+            HStack(spacing: ArmilSpacing.xs) {
+                Text(appState.t("第 \(turn.round) 轮", "Round \(turn.round)"))
+                    .font(ArmilTypography.code)
+                    .monospacedDigit()
+                    .foregroundStyle(ArmilColors.textSecondary)
+                Rectangle()
+                    .fill(ArmilColors.border)
+                    .frame(height: 1)
+            }
 
             ForEach(turn.events) { event in
                 if event.kind == "user" {
-                    Text(event.text)
-                        .font(ArmilTypography.body)
-                        .foregroundStyle(ArmilColors.textPrimary)
-                        .padding(ArmilSpacing.xs)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                .fill(ArmilColors.accentSoft)
-                        )
+                    HStack {
+                        Spacer(minLength: ArmilSpacing.lg)
+                        Text(event.text)
+                            .font(ArmilTypography.body)
+                            .foregroundStyle(ArmilColors.textPrimary)
+                            .padding(.horizontal, ArmilSpacing.sm)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accentSoft)
+                            )
+                    }
                 } else if event.kind == "tool" {
                     HStack(spacing: 6) {
                         Image(systemName: "terminal")
@@ -794,31 +958,32 @@ public struct DelegationInspectorSheet: View {
                             .foregroundStyle(ArmilColors.textSecondary)
                             .lineLimit(2)
                     }
+                    .padding(.vertical, 2)
                 } else if event.kind == "error" {
                     Text(event.text)
                         .font(ArmilTypography.body)
                         .foregroundStyle(ArmilColors.stop)
+                        .padding(ArmilSpacing.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                .fill(ArmilColors.stopSoft)
+                        )
                 } else if !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ArmilMarkdownView(event.text)
                 }
             }
         }
-        .padding(ArmilSpacing.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                .fill(ArmilColors.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                .strokeBorder(ArmilColors.border, lineWidth: 1)
-        )
     }
 
-    private func childSupplementComposer(session: CockpitSession, delegation: CollaborationDelegation) -> some View {
+    private func childSupplementComposer(
+        session: CockpitSession,
+        delegation: CollaborationDelegation,
+        isBottomMost: Bool
+    ) -> some View {
         let canSend = !isSendingSupplement && !supplementText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 0) {
-            Divider().overlay(ArmilColors.border)
+            Rectangle().fill(ArmilColors.border).frame(height: 1)
             HStack(alignment: .bottom, spacing: ArmilSpacing.xs) {
                 TextField(
                     delegation.task?.isUserOwned == true
@@ -831,6 +996,7 @@ public struct DelegationInspectorSheet: View {
                 .lineLimit(1...4)
                 .padding(.horizontal, ArmilSpacing.sm)
                 .padding(.vertical, 10)
+                .frame(minHeight: ArmilSpacing.minTouchTarget)
                 .background(
                     RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                         .fill(ArmilColors.surface)
@@ -861,372 +1027,259 @@ public struct DelegationInspectorSheet: View {
                     if isSendingSupplement {
                         ProgressView()
                             .tint(ArmilColors.onAccent)
-                            .frame(width: 44, height: 44)
+                            .frame(width: ArmilSpacing.minTouchTarget, height: ArmilSpacing.minTouchTarget)
                     } else {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(ArmilColors.onAccent)
-                            .frame(width: 44, height: 44)
+                            .frame(width: ArmilSpacing.minTouchTarget, height: ArmilSpacing.minTouchTarget)
                     }
                 }
                 .background(
                     RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                         .fill(ArmilColors.accent)
                 )
-                .buttonStyle(.plain)
+                .buttonStyle(.armilPress)
                 .disabled(!canSend)
                 .opacity(canSend ? 1.0 : 0.45)
             }
             .padding(.horizontal, ArmilSpacing.md)
-            .padding(.vertical, ArmilSpacing.xs)
+            .padding(.top, ArmilSpacing.xs)
+            .padding(.bottom, isBottomMost ? ArmilSpacing.bottomSafeClearance : ArmilSpacing.xs)
             .background(ArmilColors.canvas)
         }
     }
 
-    // MARK: - Unified V3 Intervention Footer (`POST /api/v1/delegations/:id/control`)
+    // MARK: - Clean Single-Row Intervention Footer (Native Menu + Dedicated Modal Sheets, Zero Inline Tray Pile-Up)
 
     private func interventionFooter(session: CockpitSession, delegation: CollaborationDelegation) -> some View {
         let isBusy = appState.busyDelegationIds.contains(delegation.id)
         let isPendingStart = delegation.startApprovalStatus == "pending"
+        let permMode = CollaborationV3Policy.resolvedPermissionMode(delegation: delegation)
+        let railIdentity = "\(delegation.id):\(delegation.task?.revision ?? 0):\(delegation.task?.runNo ?? 0):\(delegation.task?.attemptNo ?? 0)"
+        let canReassign = delegation.task != nil && delegation.task?.waived != true && delegation.deliveredToParent != true
+        let canStopRelay = CollaborationV3Policy.canStopRelay(delegation: delegation)
+        let canWaive = CollaborationV3Policy.canWaive(delegation: delegation)
+        let canCancel = CollaborationV3Policy.canCancel(delegation: delegation)
+        let hasSecondaryMenu = canReassign || canStopRelay || canWaive || canCancel
 
-        return VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            Divider().overlay(ArmilColors.border)
+        return VStack(spacing: 0) {
+            Rectangle().fill(ArmilColors.border).frame(height: 1)
 
-            if showReassignPicker, let task = delegation.task {
-                reassignPickerTray(session: session, delegation: delegation, task: task, isBusy: isBusy)
-            }
-
-            if showWaiveForm {
-                waiveFormTray(session: session, delegation: delegation, isBusy: isBusy)
-            }
-
-            if showReturnConfirm {
-                returnConfirmTray(session: session, delegation: delegation, isBusy: isBusy)
-            }
-
-            if showMoreActions {
-                moreInterventionsTray(session: session, delegation: delegation, isBusy: isBusy)
-            }
-
-            // Primary action bar
-            HStack(spacing: ArmilSpacing.xs) {
+            Group {
                 if isPendingStart {
-                    actionButton(
-                        title: appState.t("拒绝", "Deny"),
-                        style: .stopSoft,
-                        disabled: isBusy
-                    ) {
-                        Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .deny) }
-                    }
-                    actionButton(
-                        title: appState.t("改选", "Reassign"),
-                        style: .neutral,
-                        disabled: isBusy
-                    ) {
-                        openReassignPicker(stageId: session.stageId)
-                    }
-                    actionButton(
-                        title: appState.t("批准本次", "Approve"),
-                        style: .accent,
-                        disabled: isBusy
-                    ) {
-                        Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .approve) }
+                    switch permMode {
+                    case .unknown:
+                        VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                            HStack(spacing: ArmilSpacing.xs) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(appState.t("正在同步委派权限模式，确认前暂不可批准", "Syncing permission mode — approval locked until verified"))
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack(spacing: ArmilSpacing.xs) {
+                                actionButton(
+                                    title: appState.t("拒绝", "Deny"),
+                                    style: .stopSoft,
+                                    disabled: isBusy
+                                ) {
+                                    ArmilHaptics.warning()
+                                    Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .deny) }
+                                }
+                                actionButton(
+                                    title: appState.t("同步详情", "Sync Details"),
+                                    style: .neutral,
+                                    disabled: isLoadingDetail
+                                ) {
+                                    ArmilHaptics.tap()
+                                    Task { await reloadAll() }
+                                }
+                            }
+                        }
+
+                    case .write:
+                        VStack(spacing: ArmilSpacing.xs) {
+                            if canReassign {
+                                actionButton(
+                                    title: appState.t("改派路由组合", "Reassign Route"),
+                                    style: .neutral,
+                                    disabled: isBusy
+                                ) {
+                                    ArmilHaptics.tap()
+                                    showReassignSheet = true
+                                }
+                            }
+                            ConfirmRail(
+                                leftLabel: appState.t("拒绝", "Deny"),
+                                rightLabel: appState.t("批准可写", "Approve Write"),
+                                leftIsDestructive: true,
+                                isDisabled: isReadOnly,
+                                isBusy: isBusy,
+                                onRightConfirm: {
+                                    Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .approve) }
+                                },
+                                onLeftConfirm: {
+                                    Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .deny) }
+                                }
+                            )
+                            .id("inspector-write-rail-\(railIdentity)")
+                        }
+
+                    case .readonly:
+                        HStack(spacing: ArmilSpacing.xs) {
+                            actionButton(
+                                title: appState.t("拒绝", "Deny"),
+                                style: .stopSoft,
+                                disabled: isBusy
+                            ) {
+                                ArmilHaptics.warning()
+                                Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .deny) }
+                            }
+
+                            if canReassign {
+                                actionButton(
+                                    title: appState.t("改派", "Reassign"),
+                                    style: .neutral,
+                                    disabled: isBusy
+                                ) {
+                                    ArmilHaptics.tap()
+                                    showReassignSheet = true
+                                }
+                            }
+
+                            actionButton(
+                                title: appState.t("批准只读", "Approve"),
+                                style: .accent,
+                                disabled: isBusy
+                            ) {
+                                ArmilHaptics.success()
+                                Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .approve) }
+                            }
+                        }
                     }
                 } else {
-                    if CollaborationV3Policy.canTakeover(delegation: delegation) {
-                        actionButton(
-                            title: appState.t("接管", "Take Over"),
-                            style: .accent,
-                            disabled: isBusy
-                        ) {
-                            Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .takeover) }
-                        }
-                    } else if CollaborationV3Policy.canHandback(delegation: delegation) {
-                        actionButton(
-                            title: appState.t("交还继续", "Hand Back"),
-                            style: .neutral,
-                            disabled: isBusy
-                        ) {
-                            Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .handback) }
-                        }
-                    }
-
-                    if CollaborationV3Policy.canReturnResult(delegation: delegation) {
-                        actionButton(
-                            title: appState.t("回传结果", "Return"),
-                            style: .accent,
-                            disabled: isBusy
-                        ) {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                showReturnConfirm.toggle()
-                                showReassignPicker = false
-                                showWaiveForm = false
+                    HStack(spacing: ArmilSpacing.xs) {
+                        if CollaborationV3Policy.canTakeover(delegation: delegation) {
+                            actionButton(
+                                title: appState.t("接管", "Take Over"),
+                                style: .accent,
+                                disabled: isBusy
+                            ) {
+                                ArmilHaptics.tap()
+                                Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .takeover) }
+                            }
+                        } else if CollaborationV3Policy.canHandback(delegation: delegation) {
+                            actionButton(
+                                title: appState.t("交还继续", "Hand Back"),
+                                style: .neutral,
+                                disabled: isBusy
+                            ) {
+                                ArmilHaptics.tap()
+                                Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .handback) }
                             }
                         }
-                    }
 
-                    actionButton(
-                        title: showMoreActions ? appState.t("收起干预", "Hide") : appState.t("干预", "Intervene"),
-                        style: .neutral,
-                        disabled: isBusy
-                    ) {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            showMoreActions.toggle()
-                            if !showMoreActions {
-                                showReassignPicker = false
-                                showWaiveForm = false
-                                showReturnConfirm = false
+                        if CollaborationV3Policy.canReturnResult(delegation: delegation) {
+                            actionButton(
+                                title: appState.t("回传结果", "Return Result"),
+                                style: .accent,
+                                disabled: isBusy
+                            ) {
+                                ArmilHaptics.tap()
+                                showReturnSheet = true
                             }
+                        }
+
+                        if hasSecondaryMenu {
+                            Menu {
+                                if canReassign {
+                                    Button {
+                                        showReassignSheet = true
+                                    } label: {
+                                        Label(appState.t("本次改派组合", "Reassign Route"), systemImage: "arrow.triangle.branch")
+                                    }
+                                }
+                                if canStopRelay {
+                                    Button {
+                                        Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .stopRelay) }
+                                    } label: {
+                                        Label(appState.t("停止自动接力", "Stop Auto Relay"), systemImage: "pause.circle")
+                                    }
+                                }
+                                if canWaive {
+                                    Button(role: .destructive) {
+                                        showWaiveSheet = true
+                                    } label: {
+                                        Label(appState.t("撤销本次协作要求", "Waive Requirement"), systemImage: "minus.circle")
+                                    }
+                                }
+                                if canCancel {
+                                    Button(role: .destructive) {
+                                        showCancelConfirm = true
+                                    } label: {
+                                        Label(appState.t("终止子任务", "Cancel Subtask"), systemImage: "xmark.octagon")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 15, weight: .semibold))
+                                    if !CollaborationV3Policy.canTakeover(delegation: delegation)
+                                        && !CollaborationV3Policy.canHandback(delegation: delegation)
+                                        && !CollaborationV3Policy.canReturnResult(delegation: delegation) {
+                                        Text(appState.t("更多干预", "Intervene"))
+                                            .font(ArmilTypography.bodyMedium)
+                                    }
+                                }
+                                .foregroundStyle(ArmilColors.textPrimary)
+                                .frame(
+                                    maxWidth: (!CollaborationV3Policy.canTakeover(delegation: delegation)
+                                               && !CollaborationV3Policy.canHandback(delegation: delegation)
+                                               && !CollaborationV3Policy.canReturnResult(delegation: delegation)) ? .infinity : nil
+                                )
+                                .frame(minWidth: ArmilSpacing.minTouchTarget, minHeight: ArmilSpacing.minTouchTarget)
+                                .padding(.horizontal, ArmilSpacing.sm)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.surface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                )
+                            }
+                            .disabled(isBusy)
+                            .accessibilityLabel(appState.t("更多干预操作", "More interventions"))
                         }
                     }
                 }
             }
             .padding(.horizontal, ArmilSpacing.md)
-            .padding(.bottom, ArmilSpacing.sm)
+            .padding(.top, ArmilSpacing.sm)
+            .padding(.bottom, ArmilSpacing.bottomSafeClearance)
         }
         .background(ArmilColors.canvas)
     }
 
-    private func moreInterventionsTray(session: CockpitSession, delegation: CollaborationDelegation, isBusy: Bool) -> some View {
-        VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-            HStack(spacing: ArmilSpacing.xs) {
-                if delegation.task?.waived != true && delegation.deliveredToParent != true {
-                    actionButton(
-                        title: appState.t("本次改派", "Reassign"),
-                        style: .neutral,
-                        disabled: isBusy
-                    ) {
-                        openReassignPicker(stageId: session.stageId)
-                    }
-                }
-                if CollaborationV3Policy.canStopRelay(delegation: delegation) {
-                    actionButton(
-                        title: appState.t("停止接力", "Stop Relay"),
-                        style: .neutral,
-                        disabled: isBusy
-                    ) {
-                        Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .stopRelay) }
-                    }
-                }
-                if CollaborationV3Policy.canWaive(delegation: delegation) {
-                    actionButton(
-                        title: appState.t("撤销要求", "Waive"),
-                        style: .stopSoft,
-                        disabled: isBusy
-                    ) {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            showWaiveForm.toggle()
-                            showReassignPicker = false
-                            showReturnConfirm = false
-                        }
-                    }
-                }
+    private func legacyV2Footer(session: CockpitSession, delegation: CollaborationDelegation) -> some View {
+        let isBusy = appState.busyDelegationIds.contains(delegation.id)
+        return VStack(spacing: 0) {
+            Rectangle().fill(ArmilColors.border).frame(height: 1)
+            TwoStepConfirmButton(
+                title: appState.t("取消子任务", "Cancel Subtask"),
+                confirmTitle: appState.t("再次点击确认取消", "Tap Again to Confirm Cancel"),
+                isDestructive: true,
+                isDisabled: isReadOnly || isBusy
+            ) {
+                Task { await appState.cancelDelegation(session: session, delegationId: delegation.id) }
             }
-
-            if CollaborationV3Policy.canCancel(delegation: delegation) {
-                TwoStepConfirmButton(
-                    title: appState.t("终止子任务", "Cancel Subtask"),
-                    confirmTitle: appState.t("再次点击确认终止", "Tap Again to Cancel"),
-                    isDestructive: true,
-                    isDisabled: isBusy,
-                    isBusy: isBusy
-                ) {
-                    Task { _ = await appState.controlDelegation(session: session, delegation: delegation, action: .cancel) }
-                }
-            }
+            .padding(.horizontal, ArmilSpacing.md)
+            .padding(.top, ArmilSpacing.sm)
+            .padding(.bottom, ArmilSpacing.bottomSafeClearance)
         }
-        .padding(.horizontal, ArmilSpacing.md)
-    }
-
-    private func openReassignPicker(stageId: String) {
-        withAnimation(.easeOut(duration: 0.14)) {
-            showReassignPicker.toggle()
-            showWaiveForm = false
-            showReturnConfirm = false
-        }
-        if showReassignPicker {
-            Task {
-                isLoadingRoutes = true
-                defer { isLoadingRoutes = false }
-                _ = await appState.refreshCollaborationRoutes(stageId: stageId)
-            }
-        }
-    }
-
-    private func reassignPickerTray(
-        session: CockpitSession,
-        delegation: CollaborationDelegation,
-        task: CollaborationTask,
-        isBusy: Bool
-    ) -> some View {
-        let allRoutes = appState.collaborationRoutesByStageId[session.stageId] ?? []
-        let candidates = CollaborationV3Policy.filterReassignCandidates(
-            routes: allRoutes,
-            policy: session.collaboration?.policy,
-            task: task
-        )
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(appState.t("选择改派组合（≤ L\(task.minProtection)）", "Reassign Route (≤ L\(task.minProtection))"))
-                    .font(ArmilTypography.bodyMedium)
-                    .foregroundStyle(ArmilColors.textPrimary)
-                Spacer()
-                Button(appState.t("收起", "Close")) {
-                    showReassignPicker = false
-                }
-                .font(ArmilTypography.body)
-                .foregroundStyle(ArmilColors.textSecondary)
-            }
-
-            if isLoadingRoutes && candidates.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, ArmilSpacing.xs)
-            } else if candidates.isEmpty {
-                Text(appState.t("当前没有满足保护等级与策略授权的可用候选组合。", "No authorized routes match the protection tier and locks."))
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textSecondary)
-            } else {
-                ScrollView {
-                    VStack(spacing: 6) {
-                        ForEach(candidates) { route in
-                            let isCurrentRoute = task.route?.id == route.id
-                            Button {
-                                Task {
-                                    let ok = await appState.controlDelegation(
-                                        session: session,
-                                        delegation: delegation,
-                                        action: .reassign,
-                                        routeId: route.id
-                                    )
-                                    if ok { showReassignPicker = false }
-                                }
-                            } label: {
-                                HStack(spacing: ArmilSpacing.xs) {
-                                    AgentBrandIconView(engine: route.engine, size: 14, color: ArmilColors.textPrimary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(route.name)
-                                                .font(ArmilTypography.bodyMedium)
-                                                .foregroundStyle(ArmilColors.textPrimary)
-                                            ArmilTag(route.tierBadgeTitle(language: appState.language), tone: .neutral)
-                                            if isCurrentRoute {
-                                                ArmilTag(appState.t("当前", "Current"), tone: .accent)
-                                            }
-                                        }
-                                        let modelText = route.model == "default"
-                                            ? appState.t("引擎默认", "Engine Default")
-                                            : route.model
-                                        let detailLine = [modelText, route.effort, route.accountLabel, route.routeLabel]
-                                            .compactMap { $0 }
-                                            .filter { !$0.isEmpty }
-                                            .joined(separator: " · ")
-                                        Text("\(detailLine)\(appState.t("（上游未确认）", " (Unconfirmed)"))")
-                                            .font(ArmilTypography.code)
-                                            .foregroundStyle(ArmilColors.textSecondary)
-                                            .lineLimit(2)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(ArmilSpacing.xs)
-                                .frame(minHeight: ArmilSpacing.minTouchTarget)
-                                .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .fill(ArmilColors.surface)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .strokeBorder(ArmilColors.border, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isBusy)
-                        }
-                    }
-                }
-                .frame(maxHeight: 200)
-            }
-        }
-        .padding(.horizontal, ArmilSpacing.md)
-    }
-
-    private func waiveFormTray(session: CockpitSession, delegation: CollaborationDelegation, isBusy: Bool) -> some View {
-        let trimmed = waiveReason.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(appState.t("撤销本次协作要求（必须填写原因）", "Waive requirement (reason required)"))
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.stop)
-            TextField(appState.t("输入撤销原因…", "Enter waive reason…"), text: $waiveReason)
-                .font(ArmilTypography.body)
-                .padding(ArmilSpacing.xs)
-                .frame(minHeight: ArmilSpacing.minTouchTarget)
-                .background(
-                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                        .fill(ArmilColors.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                        .strokeBorder(ArmilColors.border, lineWidth: 1)
-                )
-            HStack(spacing: ArmilSpacing.xs) {
-                actionButton(title: appState.t("取消", "Cancel"), style: .neutral, disabled: isBusy) {
-                    showWaiveForm = false
-                }
-                actionButton(title: appState.t("确认撤销", "Confirm Waive"), style: .stop, disabled: isBusy || trimmed.isEmpty) {
-                    let reason = trimmed
-                    Task {
-                        let ok = await appState.controlDelegation(
-                            session: session,
-                            delegation: delegation,
-                            action: .waive,
-                            reason: reason
-                        )
-                        if ok {
-                            waiveReason = ""
-                            showWaiveForm = false
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, ArmilSpacing.md)
-    }
-
-    private func returnConfirmTray(session: CockpitSession, delegation: CollaborationDelegation, isBusy: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(appState.t("确认将以下结论回传给主 Agent", "Confirm returning conclusion to main agent"))
-                .font(ArmilTypography.bodyMedium)
-                .foregroundStyle(ArmilColors.textPrimary)
-            if let conclusion = delegation.conclusion, !conclusion.isEmpty {
-                Text(ArmilMarkdownParser.plainSummary(conclusion))
-                    .font(ArmilTypography.body)
-                    .foregroundStyle(ArmilColors.textSecondary)
-                    .lineLimit(3)
-                    .padding(ArmilSpacing.xs)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                            .fill(ArmilColors.surface)
-                    )
-            }
-            HStack(spacing: ArmilSpacing.xs) {
-                actionButton(title: appState.t("取消", "Cancel"), style: .neutral, disabled: isBusy) {
-                    showReturnConfirm = false
-                }
-                actionButton(title: appState.t("确认回传", "Confirm Return"), style: .accent, disabled: isBusy) {
-                    Task {
-                        let ok = await appState.controlDelegation(
-                            session: session,
-                            delegation: delegation,
-                            action: .returnResult
-                        )
-                        if ok { showReturnConfirm = false }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, ArmilSpacing.md)
+        .background(ArmilColors.canvas)
     }
 
     private enum ActionButtonStyle {
@@ -1275,9 +1328,305 @@ public struct DelegationInspectorSheet: View {
                         .strokeBorder(border, lineWidth: 1)
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.armilPress)
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1.0)
+    }
+}
+
+// MARK: - Dedicated Intervention Sub-Sheets (Replacing Inline Trays)
+
+private struct DelegationReassignSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let session: CockpitSession
+    let delegation: CollaborationDelegation
+    let task: CollaborationTask
+
+    @State private var isLoadingRoutes = false
+
+    var body: some View {
+        let allRoutes = appState.collaborationRoutesByStageId[session.stageId] ?? []
+        let candidates = CollaborationV3Policy.filterReassignCandidates(
+            routes: allRoutes,
+            policy: session.collaboration?.policy,
+            task: task
+        )
+        let isBusy = appState.busyDelegationIds.contains(delegation.id)
+
+        NavigationStack {
+            ZStack {
+                ArmilColors.canvas.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                        Text(appState.t(
+                            "仅展示满足保护等级（≤ L\(task.minProtection)）与当前策略授权的可用路由组合。",
+                            "Showing authorized routes meeting protection tier ≤ L\(task.minProtection) and locks."
+                        ))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+
+                        if isLoadingRoutes && candidates.isEmpty {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, ArmilSpacing.lg)
+                        } else if candidates.isEmpty {
+                            Text(appState.t("当前没有满足条件的可用候选组合。", "No authorized routes match the protection tier and locks."))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                                .padding(ArmilSpacing.md)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                        .fill(ArmilColors.surface)
+                                )
+                        } else {
+                            ForEach(candidates) { route in
+                                let isCurrentRoute = task.route?.id == route.id
+                                Button {
+                                    Task {
+                                        let ok = await appState.controlDelegation(
+                                            session: session,
+                                            delegation: delegation,
+                                            action: .reassign,
+                                            routeId: route.id
+                                        )
+                                        if ok { dismiss() }
+                                    }
+                                } label: {
+                                    HStack(spacing: ArmilSpacing.sm) {
+                                        AgentBrandIconView(engine: route.engine, size: 16, color: ArmilColors.textPrimary)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(route.name)
+                                                    .font(ArmilTypography.bodyLgMedium)
+                                                    .foregroundStyle(ArmilColors.textPrimary)
+                                                    .lineLimit(1)
+                                                Text(route.tierBadgeTitle(language: appState.language))
+                                                    .font(ArmilTypography.code)
+                                                    .foregroundStyle(ArmilColors.textSecondary)
+                                                if isCurrentRoute {
+                                                    ArmilTag(appState.t("当前", "Current"), tone: .accent)
+                                                }
+                                            }
+                                            let modelText = route.model == "default"
+                                                ? appState.t("引擎默认", "Engine Default")
+                                                : route.model
+                                            let detailLine = [modelText, route.effort, route.accountLabel, route.routeLabel]
+                                                .compactMap { $0 }
+                                                .filter { !$0.isEmpty }
+                                                .joined(separator: " · ")
+                                            if !detailLine.isEmpty {
+                                                Text(detailLine)
+                                                    .font(ArmilTypography.code)
+                                                    .foregroundStyle(ArmilColors.textSecondary)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                            Text(appState.t("渠道配置 · 上游未确认", "Configured route · Upstream unconfirmed"))
+                                                .font(ArmilTypography.body)
+                                                .foregroundStyle(ArmilColors.textSecondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(ArmilSpacing.sm)
+                                    .frame(minHeight: ArmilSpacing.minTouchTarget)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                            .fill(isCurrentRoute ? ArmilColors.accentSoft : ArmilColors.surface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                            .strokeBorder(isCurrentRoute ? ArmilColors.accent : ArmilColors.border, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.armilPress)
+                                .disabled(isBusy)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, ArmilSpacing.md)
+                    .padding(.vertical, ArmilSpacing.md)
+                }
+            }
+            .navigationTitle(appState.t("选择改派组合", "Reassign Route"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(appState.t("取消", "Cancel")) { dismiss() }
+                        .font(ArmilTypography.bodyMedium)
+                }
+            }
+            .task {
+                isLoadingRoutes = true
+                defer { isLoadingRoutes = false }
+                _ = await appState.refreshCollaborationRoutes(stageId: session.stageId)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+private struct DelegationWaiveSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let session: CockpitSession
+    let delegation: CollaborationDelegation
+
+    @State private var reason: String = ""
+
+    var body: some View {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isBusy = appState.busyDelegationIds.contains(delegation.id)
+
+        NavigationStack {
+            ZStack {
+                ArmilColors.canvas.ignoresSafeArea()
+
+                VStack(alignment: .leading, spacing: ArmilSpacing.md) {
+                    Text(appState.t("撤销本次协作要求必须填写原因，操作将记入审计日志。", "A reason is required to waive this collaboration requirement and will be logged."))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+
+                    TextField(appState.t("输入撤销原因…", "Enter waive reason…"), text: $reason, axis: .vertical)
+                        .font(ArmilTypography.bodyLg)
+                        .lineLimit(3...6)
+                        .padding(ArmilSpacing.sm)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .strokeBorder(ArmilColors.border, lineWidth: 1)
+                        )
+
+                    Spacer()
+
+                    Button {
+                        let finalReason = trimmed
+                        Task {
+                            let ok = await appState.controlDelegation(
+                                session: session,
+                                delegation: delegation,
+                                action: .waive,
+                                reason: finalReason
+                            )
+                            if ok { dismiss() }
+                        }
+                    } label: {
+                        Text(appState.t("确认撤销要求", "Confirm Waive"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.onStop)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 50)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.stop)
+                            )
+                    }
+                    .buttonStyle(.armilPress)
+                    .disabled(isBusy || trimmed.isEmpty)
+                    .opacity((isBusy || trimmed.isEmpty) ? 0.45 : 1.0)
+                }
+                .padding(.horizontal, ArmilSpacing.md)
+                .padding(.top, ArmilSpacing.md)
+                .padding(.bottom, ArmilSpacing.bottomSafeClearance)
+            }
+            .navigationTitle(appState.t("撤销协作要求", "Waive Requirement"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(appState.t("取消", "Cancel")) { dismiss() }
+                        .font(ArmilTypography.bodyMedium)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+private struct DelegationReturnSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let session: CockpitSession
+    let delegation: CollaborationDelegation
+
+    var body: some View {
+        let isBusy = appState.busyDelegationIds.contains(delegation.id)
+
+        NavigationStack {
+            ZStack {
+                ArmilColors.canvas.ignoresSafeArea()
+
+                VStack(alignment: .leading, spacing: ArmilSpacing.md) {
+                    Text(appState.t("确认将以下子任务结论回传给主 Agent，并释放接管状态：", "Confirm returning this conclusion to the main agent:"))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+
+                    ScrollView {
+                        if let conclusion = delegation.conclusion, !conclusion.isEmpty {
+                            ArmilMarkdownView(conclusion, compact: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text(appState.t("暂无结论文本。", "No conclusion text."))
+                                .font(ArmilTypography.body)
+                                .foregroundStyle(ArmilColors.textSecondary)
+                        }
+                    }
+                    .padding(ArmilSpacing.sm)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(
+                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                            .fill(ArmilColors.surface)
+                    )
+
+                    Button {
+                        Task {
+                            let ok = await appState.controlDelegation(
+                                session: session,
+                                delegation: delegation,
+                                action: .returnResult
+                            )
+                            if ok { dismiss() }
+                        }
+                    } label: {
+                        Text(appState.t("确认回传给主 Agent", "Confirm Return"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 50)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accent)
+                            )
+                    }
+                    .buttonStyle(.armilPress)
+                    .disabled(isBusy)
+                    .opacity(isBusy ? 0.5 : 1.0)
+                }
+                .padding(.horizontal, ArmilSpacing.md)
+                .padding(.top, ArmilSpacing.md)
+                .padding(.bottom, ArmilSpacing.bottomSafeClearance)
+            }
+            .navigationTitle(appState.t("回传结论", "Return Conclusion"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(appState.t("取消", "Cancel")) { dismiss() }
+                        .font(ArmilTypography.bodyMedium)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 #endif

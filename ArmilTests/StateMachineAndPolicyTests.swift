@@ -1244,6 +1244,290 @@ final class StateMachineAndPolicyTests: XCTestCase {
         XCTAssertEqual(filteredUnlocked.map(\.id), ["r_l1"]) // r_l2 excluded by policy, r_l3 exceeds tier 2, r_unavail unavailable
     }
 
+    func testCollaborationDockSummaryInlineActionQueueAndSubAgentGrouping() {
+        let startApproval = DelegationPendingApproval(
+            approvalId: "ap_start_1",
+            childStageId: "st_child_1",
+            attempt: 1,
+            delegationId: "del_start",
+            delegationTitle: "Write UI Refactor",
+            agentId: "local-codex",
+            engine: "codex",
+            toolName: "Start Delegation",
+            kind: "delegation_start"
+        )
+        let toolApproval = DelegationPendingApproval(
+            approvalId: "ap_tool_2",
+            childStageId: "st_child_2",
+            attempt: 1,
+            delegationId: "del_running",
+            delegationTitle: "Run Swift Tests",
+            agentId: "local-claude",
+            engine: "claude-code",
+            toolName: "Bash",
+            command: "swift test"
+        )
+
+        let pendingDel = CollaborationDelegation(
+            id: "del_start",
+            childStageId: "st_child_1",
+            agentId: "local-codex",
+            engine: "codex",
+            mode: "write",
+            title: "Write UI Refactor",
+            status: "queued",
+            startApprovalStatus: "pending",
+            task: CollaborationTask(revision: 1, runNo: 1, attemptNo: 1, hold: "可写委派需确认")
+        )
+        let runningDel = CollaborationDelegation(
+            id: "del_running",
+            childStageId: "st_child_2",
+            agentId: "local-claude",
+            engine: "claude-code",
+            mode: "readonly",
+            title: "Run Swift Tests",
+            status: "running",
+            execution: DelegationExecution(requestedModel: "claude-sonnet-4-6", reportedModel: "claude-sonnet-4-6", inputTokens: 8_000, outputTokens: 4_500, durationMs: 12_400)
+        )
+        let doneDel1 = CollaborationDelegation(
+            id: "del_done_1",
+            agentId: "local-agy",
+            engine: "agy",
+            mode: "readonly",
+            title: "Review Diff",
+            status: "completed",
+            deliveredToParent: true
+        )
+        let doneDel2 = CollaborationDelegation(
+            id: "del_done_2",
+            agentId: "local-codex",
+            engine: "codex",
+            mode: "readonly",
+            title: "Audit Concurrency",
+            status: "completed",
+            deliveredToParent: true
+        )
+        let extraRunningDel = CollaborationDelegation(
+            id: "del_active_clean",
+            agentId: "local-dsh",
+            engine: "dsh",
+            mode: "readonly",
+            title: "Check Copy",
+            status: "running"
+        )
+
+        let collab = SessionCollaborationState(
+            deliveryGap: "还有 1 项未处理",
+            policy: SessionCollaborationPolicy(enabled: true, version: 3, processEnabled: true, strategy: .auto),
+            paused: true,
+            limitReached: true,
+            delegations: [doneDel1, pendingDel, runningDel, doneDel2, extraRunningDel],
+            pendingApprovals: [startApproval, toolApproval]
+        )
+        let mainQuestion = PendingQuestion(
+            requestId: "q_main",
+            questions: [StructuredQuestionItem(id: "q1", prompt: "Continue?")]
+        )
+        let session = makeSession(
+            id: "wi_collab_ui",
+            status: .running,
+            pendingQuestion: mainQuestion,
+            collaboration: collab
+        )
+
+        // 1. CollaborationDockSummary picks strictly ONE highest-priority badge (pending approvals > deliveryGap > paused > limit)
+        let dockZh = CollaborationDockSummary.build(session: session, collab: collab, language: .zhHans)
+        XCTAssertEqual(dockZh.activeCount, 3) // pendingDel (queued), runningDel, extraRunningDel
+        XCTAssertEqual(dockZh.totalCount, 5)
+        XCTAssertEqual(dockZh.primaryBadge, CollaborationBadgeSpec(title: "待审批 2", tone: .stop))
+        // Avatar cluster deduplicates agentId and caps at 3 with pending/active first
+        XCTAssertEqual(dockZh.avatars.count, 3)
+        XCTAssertEqual(dockZh.avatars.first?.agentId, "local-codex")
+
+        // When no pendingApprovals exist, deliveryGap surfaces cleanly as the single badge
+        let gapCollab = SessionCollaborationState(
+            deliveryGap: "缺少复核回执",
+            policy: SessionCollaborationPolicy(enabled: true, version: 3),
+            paused: true,
+            delegations: [doneDel1]
+        )
+        let gapSession = makeSession(id: "wi_gap", status: .readyReview, collaboration: gapCollab)
+        let gapDock = CollaborationDockSummary.build(session: gapSession, collab: gapCollab, language: .zhHans)
+        XCTAssertEqual(gapDock.primaryBadge, CollaborationBadgeSpec(title: "待补齐交付", tone: .stop))
+
+        // 2. ChatInlineActionItem deduplicates V3 delegationStart when already present in pendingApprovals
+        let queue = ChatInlineActionItem.buildQueue(for: session)
+        XCTAssertEqual(queue.count, 3) // startApproval, toolApproval, mainQuestion (NO duplicate v3Attention for del_start!)
+        XCTAssertEqual(queue[0], .childApproval(startApproval))
+        XCTAssertEqual(queue[1], .childApproval(toolApproval))
+        XCTAssertEqual(queue[2], .mainQuestion(mainQuestion))
+
+        // 3. DelegationListGrouping orders needsAction -> active -> finished cleanly
+        let sections = DelegationListGrouping.group(delegations: collab.delegations, pendingApprovals: collab.pendingApprovals)
+        XCTAssertEqual(sections.map(\.kind), [.needsAction, .active, .finished])
+        XCTAssertEqual(sections[0].items.map(\.id), ["del_start", "del_running"]) // del_start pending + del_running matches toolApproval
+        XCTAssertEqual(sections[1].items.map(\.id), ["del_active_clean"])
+        XCTAssertEqual(sections[2].items.map(\.id), ["del_done_1", "del_done_2"])
+
+        // 4. Chain metrics & compact list metadata honor V3 truthfulness (unknown tokens never display 0)
+        let unknownChain = ChainExecutionSummary(
+            chainId: "chain_1",
+            used: 2,
+            limit: 6,
+            startedCount: 2,
+            usage: CollaborationUsageSummary(measuredAttempts: 0, unknownAttempts: 2)
+        )
+        let unknownMetrics = CollaborationV3Formatter.chainMetrics(summary: unknownChain, activeRecoveries: 1, maxRecoveries: 2, language: .zhHans)
+        XCTAssertEqual(unknownMetrics.map(\.value), ["2/6", "1/2", "未知"])
+
+        let partialChain = ChainExecutionSummary(
+            chainId: "chain_2",
+            used: 6,
+            limit: 6,
+            startedCount: 4,
+            usage: CollaborationUsageSummary(inputTokens: 10_000, outputTokens: 2_500, measuredAttempts: 3, unknownAttempts: 1)
+        )
+        let partialMetrics = CollaborationV3Formatter.chainMetrics(summary: partialChain, language: .en)
+        XCTAssertEqual(partialMetrics.map(\.value), ["6/6", "4", "12.5k+"])
+        XCTAssertTrue(partialMetrics[0].isAlert)
+
+        let compactRunning = CollaborationV3Formatter.compactListMeta(for: runningDel, language: .zhHans)
+        XCTAssertTrue(compactRunning.contains("claude-sonnet-4-6"))
+        XCTAssertTrue(compactRunning.contains("12.4s"))
+        XCTAssertTrue(compactRunning.contains("12.5k tok"))
+    }
+
+    func testPermissionModeThreeStateRequestIdentityIsolationAndCompactModelTruthfulness() {
+        // 1. Strict 3-state permission mode: never default unknown delegation_start to readonly
+        let startUnknown = DelegationPendingApproval(
+            approvalId: "ap_u1",
+            childStageId: "st_c1",
+            attempt: 1,
+            delegationId: "del_missing",
+            toolName: "Start Delegation",
+            kind: "delegation_start"
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(approval: startUnknown, delegation: nil),
+            .unknown
+        )
+
+        let delegationWithoutMode = CollaborationDelegation(
+            id: "del_no_mode",
+            mode: nil,
+            title: "Pending",
+            status: "queued",
+            startApprovalStatus: "pending"
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(approval: startUnknown, delegation: delegationWithoutMode),
+            .unknown
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(delegation: delegationWithoutMode),
+            .unknown
+        )
+
+        let writeKindApproval = DelegationPendingApproval(
+            approvalId: "ap_w1",
+            childStageId: "st_c1",
+            attempt: 1,
+            delegationId: nil,
+            toolName: "Write Delegation",
+            kind: "write_delegation"
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(approval: writeKindApproval, delegation: nil),
+            .write
+        )
+
+        let writeDelegation = CollaborationDelegation(
+            id: "del_w",
+            mode: "write",
+            title: "Edit Code",
+            status: "queued",
+            startApprovalStatus: "pending"
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(approval: startUnknown, delegation: writeDelegation),
+            .write
+        )
+
+        let readonlyDelegation = CollaborationDelegation(
+            id: "del_r",
+            mode: "readonly",
+            title: "Audit",
+            status: "queued",
+            startApprovalStatus: "pending"
+        )
+        XCTAssertEqual(
+            CollaborationV3Policy.resolvedPermissionMode(approval: startUnknown, delegation: readonlyDelegation),
+            .readonly
+        )
+
+        // 2. Request identity isolation across consecutive child questions reusing "q1" on the same workItemId
+        let q1Approval = DelegationPendingApproval(
+            approvalId: "ap_q_1",
+            childStageId: "st_child_a",
+            attempt: 1,
+            delegationId: "del_a",
+            toolName: "AskUserQuestion",
+            questions: [StructuredQuestionItem(id: "q1", prompt: "Enter secret token", isSecret: true)]
+        )
+        let q2Approval = DelegationPendingApproval(
+            approvalId: "ap_q_2",
+            childStageId: "st_child_a",
+            attempt: 1,
+            delegationId: "del_a",
+            toolName: "AskUserQuestion",
+            questions: [StructuredQuestionItem(id: "q1", prompt: "Enter public branch name", isSecret: false)]
+        )
+        let q2RetryApproval = DelegationPendingApproval(
+            approvalId: "ap_q_2",
+            childStageId: "st_child_a",
+            attempt: 2,
+            delegationId: "del_a",
+            toolName: "AskUserQuestion",
+            questions: [StructuredQuestionItem(id: "q1", prompt: "Enter public branch name", isSecret: false)]
+        )
+
+        let baseSession = makeSession(id: "wi_iso", status: .running)
+        let focusId1 = FocusQueueCardKind.delegationApproval(q1Approval).identityKey(for: baseSession)
+        let focusId2 = FocusQueueCardKind.delegationApproval(q2Approval).identityKey(for: baseSession)
+        let focusId2Retry = FocusQueueCardKind.delegationApproval(q2RetryApproval).identityKey(for: baseSession)
+        XCTAssertNotEqual(focusId1, focusId2)
+        XCTAssertNotEqual(focusId2, focusId2Retry)
+
+        let dockId1 = ChatInlineActionItem.childQuestion(q1Approval, q1Approval.asPendingQuestion!).stableIdentity(for: baseSession)
+        let dockId2 = ChatInlineActionItem.childQuestion(q2Approval, q2Approval.asPendingQuestion!).stableIdentity(for: baseSession)
+        let dockId2Retry = ChatInlineActionItem.childQuestion(q2RetryApproval, q2RetryApproval.asPendingQuestion!).stableIdentity(for: baseSession)
+        XCTAssertNotEqual(dockId1, dockId2)
+        XCTAssertNotEqual(dockId2, dockId2Retry)
+
+        // 3. Compact list meta preserves tentative prefixes when model is NOT engine-reported
+        let plannedDel = CollaborationDelegation(
+            id: "del_planned",
+            mode: "readonly",
+            title: "Queued check",
+            status: "queued",
+            task: CollaborationTask(
+                route: CollaborationRoute(id: "r1", agentId: "local-codex", name: "Codex", engine: "codex", tier: 1, model: "gpt-5.4")
+            )
+        )
+        let plannedZh = CollaborationV3Formatter.compactListMeta(for: plannedDel, language: .zhHans)
+        XCTAssertTrue(plannedZh.contains("拟用 gpt-5.4"))
+
+        let requestedUnconfirmedDel = CollaborationDelegation(
+            id: "del_req",
+            mode: "readonly",
+            title: "Running check",
+            status: "running",
+            execution: DelegationExecution(requestedModel: "claude-sonnet-4-6", reportedModel: nil)
+        )
+        let reqEn = CollaborationV3Formatter.compactListMeta(for: requestedUnconfirmedDel, language: .en)
+        XCTAssertTrue(reqEn.contains("Req claude-sonnet-4-6"))
+    }
+
     // MARK: - Helper
 
     private func makeSession(

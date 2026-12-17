@@ -19,7 +19,7 @@ public struct LiveChatView: View {
     @State private var hasRequestedInitialLoad: Bool = false
     @State private var isLoadingEarlier: Bool = false
     @State private var isSendingMessage: Bool = false
-    @State private var isDelegationsExpanded: Bool = false
+    @State private var showSubtasksOverview: Bool = false
     @State private var showModelAgentSheet: Bool = false
     @State private var showControlsSheet: Bool = false
     @State private var inspectedDelegation: InspectedDelegationTarget?
@@ -294,108 +294,19 @@ public struct LiveChatView: View {
                         }
                     }
 
-                    // Inline Pending Approval Banner (main session or child delegation)
-                    if let approval = session.pendingApproval {
-                        ApprovalCard(
+                    // Unified Single-Slot Action Dock above composer (bounded height; never stacks multiple full-height cards)
+                    let inlineActions = ChatInlineActionItem.buildQueue(for: session)
+                    if !inlineActions.isEmpty {
+                        ChatInlineActionDock(
                             session: session,
-                            approval: approval,
-                            showOpenChatButton: false,
-                            isDisabled: appState.isMutatingDisabled,
-                            isBusy: appState.isSessionBusy(session.workItemId),
-                            onApprove: {
-                                Task { await appState.approveTool(session: session, requestId: approval.requestId) }
+                            items: inlineActions,
+                            onInspectDelegation: { delId in
+                                inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: delId)
                             },
-                            onDeny: { reason in
-                                Task { await appState.denyTool(session: session, requestId: approval.requestId, reason: reason) }
-                            },
-                            onOpenChat: {}
-                        )
-                        .padding(.horizontal, ArmilSpacing.md)
-                        .padding(.bottom, ArmilSpacing.xs)
-                    } else if let childApproval = session.collaboration?.pendingApprovals.first {
-                        if let childQuestion = childApproval.asPendingQuestion {
-                            QuestionCard(
-                                session: session,
-                                question: childQuestion,
-                                isDisabled: appState.isMutatingDisabled,
-                                compactInline: true,
-                                onSubmit: { answers in
-                                    Task {
-                                        await appState.submitDelegationQuestionAnswers(
-                                            session: session,
-                                            approval: childApproval,
-                                            answers: answers
-                                        )
-                                    }
-                                },
-                                onSkip: {
-                                    Task {
-                                        await appState.skipDelegationQuestion(
-                                            session: session,
-                                            approval: childApproval
-                                        )
-                                    }
-                                }
-                            )
-                            .padding(.horizontal, ArmilSpacing.md)
-                            .padding(.bottom, ArmilSpacing.xs)
-                        } else {
-                            let childAgentName = childApproval.agentId.map { appState.agentDescriptor(for: $0)?.preferredDisplayName ?? $0 }
-                            let childMeta = [
-                                appState.t("协作子任务", "Subtask"),
-                                childApproval.delegationTitle,
-                                childAgentName,
-                                childApproval.toolName
-                            ]
-                            .compactMap { $0 }
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " · ")
-
-                            ApprovalCard(
-                                session: session,
-                                approval: childApproval.asPendingApproval,
-                                tagLabel: childApproval.isStartApproval
-                                    ? appState.t("委派待确认", "Confirm Delegation")
-                                    : appState.t("协作审批", "Subtask Approval"),
-                                contextSubtitle: childMeta,
-                                showOpenChatButton: false,
-                                isDisabled: appState.isMutatingDisabled,
-                                isBusy: appState.isSessionBusy(session.workItemId),
-                                onApprove: {
-                                    Task { await appState.approveDelegationTool(session: session, approval: childApproval) }
-                                },
-                                onDeny: { reason in
-                                    Task { await appState.denyDelegationTool(session: session, approval: childApproval, reason: reason) }
-                                },
-                                onOpenChat: {}
-                            )
-                            .padding(.horizontal, ArmilSpacing.md)
-                            .padding(.bottom, ArmilSpacing.xs)
-                        }
-                    }
-
-                    // Inline Structured Question Card above composer (neutral surface, never dismissed by chat input)
-                    if let question = session.pendingQuestion {
-                        QuestionCard(
-                            session: session,
-                            question: question,
-                            isDisabled: appState.isMutatingDisabled,
-                            compactInline: true,
-                            onSubmit: { answers in
-                                Task {
-                                    await appState.submitQuestionAnswers(
-                                        session: session,
-                                        requestId: question.requestId,
-                                        answers: answers
-                                    )
-                                }
-                            },
-                            onSkip: {
-                                Task { await appState.skipQuestion(session: session, requestId: question.requestId) }
+                            onOpenSubtasksOverview: {
+                                showSubtasksOverview = true
                             }
                         )
-                        .padding(.horizontal, ArmilSpacing.md)
-                        .padding(.bottom, ArmilSpacing.xs)
                     }
 
                     // Permanently Separated Composer Bar
@@ -471,6 +382,10 @@ public struct LiveChatView: View {
                 }
                 .sheet(isPresented: $showControlsSheet) {
                     ControlsSheet(workItemId: workItemId)
+                        .environment(appState)
+                }
+                .sheet(isPresented: $showSubtasksOverview) {
+                    SubtasksOverviewSheet(workItemId: workItemId)
                         .environment(appState)
                 }
                 .sheet(item: $inspectedDelegation) { target in
@@ -733,298 +648,20 @@ public struct LiveChatView: View {
                 .background(ArmilColors.stopSoft)
             }
 
-            if let gap = session.collaboration?.deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines), !gap.isEmpty {
-                HStack(alignment: .top, spacing: ArmilSpacing.xs) {
-                    ArmilTag(appState.t("待补齐交付", "Delivery Gap"), tone: .stop)
-                    Text(gap)
-                        .font(ArmilTypography.body)
-                        .foregroundStyle(ArmilColors.stop)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, ArmilSpacing.md)
-                .padding(.vertical, 6)
-                .background(ArmilColors.stopSoft)
-            }
-
             if let collab = session.collaboration,
-               (!collab.delegations.isEmpty || collab.limitReached || collab.paused || !collab.pendingApprovals.isEmpty || collab.blockedReason != nil) {
-                collaborationStrip(session: session, collab: collab)
+               (!collab.delegations.isEmpty || collab.limitReached || collab.paused || !collab.pendingApprovals.isEmpty || collab.blockedReason != nil || collab.hasDeliveryGap) {
+                Rectangle()
+                    .fill(ArmilColors.border)
+                    .frame(height: 1)
+                CollaborationDockBar(session: session, collab: collab) {
+                    showSubtasksOverview = true
+                }
             }
 
             Rectangle()
                 .fill(ArmilColors.border)
                 .frame(height: 1)
         }
-    }
-
-    private func collaborationStrip(session: CockpitSession, collab: SessionCollaborationState) -> some View {
-        let activeCount = collab.delegations.filter(\.isActive).count
-        let hasTakeover = collab.delegations.contains(where: { $0.task?.isUserOwned == true && $0.deliveredToParent != true && $0.task?.waived != true })
-        let isReadOnly = session.status == .accepted || appState.isMutatingDisabled
-
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    isDelegationsExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: ArmilSpacing.xs) {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ArmilColors.accent)
-
-                    Text(appState.t("协作子任务 \(activeCount)/\(collab.delegations.count)", "Subtasks \(activeCount)/\(collab.delegations.count)"))
-                        .font(ArmilTypography.bodyMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(ArmilColors.textPrimary)
-
-                    if !collab.pendingApprovals.isEmpty {
-                        ArmilTag(appState.t("待确认 \(collab.pendingApprovals.count)", "Pending \(collab.pendingApprovals.count)"), tone: .stop)
-                    }
-                    if hasTakeover {
-                        ArmilTag(appState.t("由你接管", "Taken Over"), tone: .accent)
-                    }
-                    if let blocked = collab.blockedReason, !blocked.isEmpty {
-                        ArmilTag(CollaborationV3Formatter.blockedReasonTitle(blocked, language: appState.language), tone: .stop)
-                    } else if collab.limitReached {
-                        ArmilTag(appState.t("已达上限", "Limit Reached"), tone: .stop)
-                    }
-                    if collab.paused {
-                        ArmilTag(appState.t("已暂停回流", "Paused"), tone: .neutral)
-                    }
-
-                    Spacer()
-
-                    Image(systemName: isDelegationsExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(ArmilColors.textSecondary)
-                }
-                .padding(.horizontal, ArmilSpacing.md)
-                .padding(.vertical, 8)
-                .background(ArmilColors.surface)
-            }
-            .buttonStyle(.plain)
-
-            if isDelegationsExpanded {
-                VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
-                    if let chainSummary = collab.activeChainSummary {
-                        Text(CollaborationV3Formatter.chainHeaderText(
-                            summary: chainSummary,
-                            maxRecoveries: collab.policy.isV3 ? collab.policy.effectiveMaxRecoveries : nil,
-                            language: appState.language
-                        ))
-                        .font(ArmilTypography.code)
-                        .monospacedDigit()
-                        .foregroundStyle(ArmilColors.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    ForEach(collab.delegations) { item in
-                        collaborationStripRow(session: session, item: item, isReadOnly: isReadOnly)
-                    }
-
-                    HStack(spacing: ArmilSpacing.xs) {
-                        Button {
-                            Task { await appState.setCollaborationPaused(session: session, paused: !collab.paused) }
-                        } label: {
-                            Text(collab.paused
-                                 ? appState.t("恢复自动回流", "Resume Reflow")
-                                 : appState.t("暂停自动回流", "Pause Reflow"))
-                                .font(ArmilTypography.bodyMedium)
-                                .foregroundStyle(ArmilColors.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: 36)
-                                .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .fill(ArmilColors.canvas)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .strokeBorder(ArmilColors.border, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isReadOnly)
-
-                        Button {
-                            Task { await appState.extendCollaborationLimit(session: session) }
-                        } label: {
-                            Text(appState.t("追加额度", "Extend Limit"))
-                                .font(ArmilTypography.bodyMedium)
-                                .foregroundStyle(collab.limitReached ? ArmilColors.onAccent : ArmilColors.accent)
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: 36)
-                                .background(
-                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                        .fill(collab.limitReached ? ArmilColors.accent : ArmilColors.accentSoft)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isReadOnly)
-                    }
-                }
-                .padding(.horizontal, ArmilSpacing.md)
-                .padding(.bottom, ArmilSpacing.xs)
-                .background(ArmilColors.surface)
-            }
-        }
-    }
-
-    private func collaborationStripRow(
-        session: CockpitSession,
-        item: CollaborationDelegation,
-        isReadOnly: Bool
-    ) -> some View {
-        let statusTone: ArmilTag.Tone = {
-            if item.status.lowercased() == "failed" || item.status.lowercased() == "stop_unconfirmed" || item.faultKind != nil {
-                return .stop
-            }
-            if item.isActive || item.task?.isUserOwned == true || item.startApprovalStatus == "pending" || !(item.task?.hold?.isEmpty ?? true) {
-                return .accent
-            }
-            return .neutral
-        }()
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: ArmilSpacing.xs) {
-                Button {
-                    inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: item.id)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            ArmilTag(item.v3StatusTitle(language: appState.language), tone: statusTone)
-                            if let agentId = item.agentId, !agentId.isEmpty {
-                                let childAgent = appState.agentDescriptor(for: agentId)
-                                let childSafety = childAgent?.resolvedSafetyTier
-                                    ?? item.engine.flatMap { appState.engineStatus(for: $0)?.safetyTier }
-                                HStack(spacing: 4) {
-                                    AgentBrandIconView(
-                                        agent: childAgent,
-                                        fallbackAgentId: item.engine ?? agentId,
-                                        size: 12,
-                                        color: ArmilColors.textSecondary
-                                    )
-                                    Text(childAgent?.preferredDisplayName ?? agentId)
-                                        .font(ArmilTypography.code)
-                                        .foregroundStyle(ArmilColors.textSecondary)
-                                }
-                                if let childSafety {
-                                    ArmilTag(childSafety.badgeTitle(language: appState.language), tone: .neutral)
-                                }
-                            }
-                        }
-                        Text(item.title)
-                            .font(ArmilTypography.body)
-                            .foregroundStyle(ArmilColors.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        if item.isV3 || item.execution != nil {
-                            Text(CollaborationV3Formatter.modelSummary(for: item, language: appState.language))
-                                .font(ArmilTypography.code)
-                                .foregroundStyle(ArmilColors.textSecondary)
-                                .lineLimit(1)
-                            Text("\(CollaborationV3Formatter.routeSummary(for: item, language: appState.language)) · \(CollaborationV3Formatter.attemptUsageText(for: item, language: appState.language))")
-                                .font(ArmilTypography.code)
-                                .monospacedDigit()
-                                .foregroundStyle(ArmilColors.textSecondary)
-                                .lineLimit(2)
-                        }
-
-                        if let fault = item.faultKind ?? item.task?.lastFault {
-                            ArmilTag(fault.displayTitle(language: appState.language), tone: .stop)
-                        }
-
-                        if let hold = item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines), !hold.isEmpty {
-                            Text(appState.t("待处理：\(hold)", "Hold: \(hold)"))
-                                .font(ArmilTypography.body)
-                                .foregroundStyle(ArmilColors.stop)
-                                .lineLimit(2)
-                        } else if let summary = item.summary, !summary.isEmpty, summary != item.title {
-                            Text(ArmilMarkdownParser.plainSummary(summary))
-                                .font(ArmilTypography.body)
-                                .foregroundStyle(ArmilColors.textSecondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    Button {
-                        inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: item.id)
-                    } label: {
-                        Text(appState.t("透视 ›", "Inspect ›"))
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.accent)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .fill(ArmilColors.accentSoft)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    if item.isV3 && item.startApprovalStatus == "pending" {
-                        HStack(spacing: 4) {
-                            Button(appState.t("拒", "Deny")) {
-                                Task { _ = await appState.controlDelegation(session: session, delegation: item, action: .deny) }
-                            }
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.stop)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .fill(ArmilColors.stopSoft)
-                            )
-                            .buttonStyle(.plain)
-                            .disabled(isReadOnly)
-
-                            Button(appState.t("准", "OK")) {
-                                Task { _ = await appState.controlDelegation(session: session, delegation: item, action: .approve) }
-                            }
-                            .font(ArmilTypography.bodyMedium)
-                            .foregroundStyle(ArmilColors.onAccent)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                    .fill(ArmilColors.accent)
-                            )
-                            .buttonStyle(.plain)
-                            .disabled(isReadOnly)
-                        }
-                    } else if item.isActive {
-                        Button(appState.t("取消", "Cancel")) {
-                            Task { await appState.cancelDelegation(session: session, delegationId: item.id) }
-                        }
-                        .font(ArmilTypography.bodyMedium)
-                        .foregroundStyle(ArmilColors.stop)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                                .fill(ArmilColors.stopSoft)
-                        )
-                        .buttonStyle(.plain)
-                        .disabled(isReadOnly)
-                    }
-                }
-            }
-        }
-        .padding(ArmilSpacing.xs)
-        .background(
-            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                .fill(ArmilColors.canvas)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                .strokeBorder(ArmilColors.border, lineWidth: 1)
-        )
     }
 
     private func mergedTurns(for session: CockpitSession) -> [SessionTurn] {
