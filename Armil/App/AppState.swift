@@ -2367,7 +2367,8 @@ public final class AppState {
         }
         var delegation = session.collaboration?.delegations.first(where: { $0.id == targetId })
             ?? delegationDetailsById[targetId]?.delegation
-        if delegation == nil {
+        let initialPermMode = CollaborationV3Policy.resolvedPermissionMode(approval: approval, delegation: delegation)
+        if delegation == nil || initialPermMode == .unknown {
             if case .updated(let detail) = await fetchDelegationDetailOutcome(delegationId: targetId) {
                 delegation = detail.delegation
             }
@@ -2379,6 +2380,17 @@ public final class AppState {
             dirtyAuthoritativeResyncWorkItemIds.insert(session.workItemId)
             _ = await refreshSingleSession(workItemId: session.workItemId, silent: true, forceFresh: true)
             return
+        }
+        let resolvedPermMode = CollaborationV3Policy.resolvedPermissionMode(approval: approval, delegation: resolvedDelegation)
+        if allow {
+            if resolvedPermMode == .unknown {
+                transientStatusNotice = t("仍无法确认该委派是否为只读或可写，已拦截自动批准，请刷新后重试。", "Unable to verify readonly/write permission mode — approval blocked until details sync.")
+                return
+            }
+            if initialPermMode != .write && resolvedPermMode == .write {
+                transientStatusNotice = t("已同步委派详情：该子任务为可写权限，请重新核对并滑动批准。", "Synced details: this is a write delegation — please review and confirm again.")
+                return
+            }
         }
         if resolvedDelegation.task != nil {
             _ = await controlDelegation(

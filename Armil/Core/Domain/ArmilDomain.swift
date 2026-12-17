@@ -521,6 +521,35 @@ public enum FocusQueueCardKind: Equatable, Sendable {
     case question(PendingQuestion)
     case waitingReply
     case review
+
+    /// Full composite SwiftUI view identity isolating per-request `@State` (`QuestionCard` answers/secrets,
+    /// `ConfirmRail` drag state, inline deny composer) across requests sharing the same `workItemId`.
+    public func identityKey(for session: CockpitSession) -> String {
+        switch self {
+        case .approval(let a):
+            return "approval:\(session.workItemId):\(session.stageId):\(session.attempts):\(a.requestId)"
+        case .syncingApproval:
+            return "syncing:\(session.workItemId):\(session.stageId):\(session.attempts)"
+        case .delegationApproval(let ca):
+            let matched = ca.delegationId.flatMap { did in
+                session.collaboration?.delegations.first(where: { $0.id == did })
+            }
+            let ver = matched?.task.map { "v\($0.revision)-r\($0.runNo)-a\($0.attemptNo)" } ?? "v0"
+            return "del-approval:\(session.workItemId):\(ca.childStageId):\(ca.attempt):\(ca.approvalId):\(ca.delegationId ?? ""):\(ca.kind ?? ""):\(ver)"
+        case .delegationAttention(let att):
+            let matched = att.delegationId.flatMap { did in
+                session.collaboration?.delegations.first(where: { $0.id == did })
+            }
+            let ver = matched?.task.map { "v\($0.revision)-r\($0.runNo)-a\($0.attemptNo)" } ?? "v0"
+            return "del-attention:\(session.workItemId):\(att.id):\(ver)"
+        case .question(let q):
+            return "question:\(session.workItemId):\(session.stageId):\(session.attempts):\(q.requestId)"
+        case .waitingReply:
+            return "waiting-reply:\(session.workItemId):\(session.stageId):\(session.attempts)"
+        case .review:
+            return "review:\(session.workItemId):\(session.stageId):\(session.attempts)"
+        }
+    }
 }
 
 public enum QueueFilterKind: String, CaseIterable, Equatable, Sendable {
@@ -1512,6 +1541,511 @@ public enum CollaborationV3Formatter {
         case "rate_limited": return language.t("额度限流等待中", "Rate Limited")
         default: return reason
         }
+    }
+
+    /// Structured metric items for a clean 3-column summary strip (never collapses into a raw wall of monospace text).
+    public static func chainMetrics(
+        summary: ChainExecutionSummary,
+        activeRecoveries: Int? = nil,
+        maxRecoveries: Int? = nil,
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> [CollaborationChainMetricItem] {
+        var items: [CollaborationChainMetricItem] = [
+            CollaborationChainMetricItem(
+                id: "quota",
+                label: language.t("委派额度", "Quota"),
+                value: "\(summary.used)/\(summary.limit)",
+                isAlert: summary.limit > 0 && summary.used >= summary.limit
+            )
+        ]
+        if let activeRecoveries, let maxRecoveries {
+            items.append(
+                CollaborationChainMetricItem(
+                    id: "recoveries",
+                    label: language.t("自动恢复", "Recoveries"),
+                    value: "\(activeRecoveries)/\(maxRecoveries)",
+                    isAlert: maxRecoveries > 0 && activeRecoveries >= maxRecoveries
+                )
+            )
+        } else {
+            items.append(
+                CollaborationChainMetricItem(
+                    id: "runs",
+                    label: language.t("累计启动", "Runs"),
+                    value: "\(summary.startedCount)",
+                    isAlert: false
+                )
+            )
+        }
+        items.append(
+            CollaborationChainMetricItem(
+                id: "usage",
+                label: language.t("Token 用量", "Usage"),
+                value: compactChainUsageValue(for: summary, language: language),
+                isAlert: false
+            )
+        )
+        return items
+    }
+
+    /// Compact chain token total preserving the V3 invariant: absent/unmeasured tokens ALWAYS display `未知` / `Unknown`, NEVER `0`.
+    public static func compactChainUsageValue(
+        for summary: ChainExecutionSummary,
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> String {
+        if summary.startedCount <= 0 {
+            return language.t("未启动", "Idle")
+        }
+        let u = summary.usage
+        let inTok = max(0, u.inputTokens ?? 0)
+        let outTok = max(0, u.outputTokens ?? 0)
+        let total = inTok + outTok
+        if u.measuredAttempts <= 0 || total <= 0 {
+            return language.t("未知", "Unknown")
+        }
+        let base = tokenCountText(total)
+        return u.unknownAttempts > 0 ? "\(base)+" : base
+    }
+
+    /// Concise single-line list metadata for sub-agent rows (`model · duration · tokens`), avoiding 4-line dumps
+    /// while preserving V3 truthfulness: unstarted models carry `拟用`/`Planned`, unconfirmed running models carry `请求`/`Req`,
+    /// and only engine-reported models render without a tentative prefix.
+    public static func compactListMeta(
+        for delegation: CollaborationDelegation,
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> String {
+        let modelRaw: String = {
+            if let reported = delegation.execution?.reportedModel?.trimmingCharacters(in: .whitespacesAndNewlines), !reported.isEmpty {
+                return reported
+            }
+            if let requested = delegation.execution?.requestedModel?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+                let label = requested.lowercased() == "default" ? language.t("引擎默认", "Default") : requested
+                return language.t("请求 \(label)", "Req \(label)")
+            }
+            if let planned = (delegation.task?.route?.model ?? delegation.targetModel ?? delegation.model)?.trimmingCharacters(in: .whitespacesAndNewlines), !planned.isEmpty {
+                let label = planned.lowercased() == "default" ? language.t("引擎默认", "Default") : planned
+                return language.t("拟用 \(label)", "Planned \(label)")
+            }
+            return ""
+        }()
+
+        var parts: [String] = []
+        if !modelRaw.isEmpty {
+            parts.append(modelRaw)
+        }
+        if let exec = delegation.execution {
+            if let dur = exec.durationMs, dur > 0 {
+                parts.append(durationText(ms: dur, language: language))
+            }
+            let inTok = max(0, exec.inputTokens ?? 0)
+            let outTok = max(0, exec.outputTokens ?? 0)
+            let total = inTok + outTok
+            if total > 0 {
+                parts.append("\(tokenCountText(total)) tok")
+            } else {
+                parts.append(language.t("用量未知", "Usage unknown"))
+            }
+        } else if delegation.startApprovalStatus == "pending" {
+            parts.append(language.t("等待启动确认", "Awaiting confirmation"))
+        } else if delegation.status.lowercased() == "queued" {
+            parts.append(language.t("排队中", "Queued"))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Strict three-state delegation permission mode (`readonly` / `write` / `unknown`).
+/// Never assumes `.readonly` when `mode` is missing or delegation details have not yet synced,
+/// preventing accidental one-tap authorization of a `write` delegation.
+public enum DelegationPermissionMode: Equatable, Sendable {
+    case readonly
+    case write
+    case unknown
+
+    public func shortLabel(language: ArmilLanguage = ArmilLanguageStore.current) -> String {
+        switch self {
+        case .readonly: return language.t("只读", "Readonly")
+        case .write: return language.t("可写", "Write")
+        case .unknown: return language.t("权限同步中", "Mode syncing")
+        }
+    }
+
+    public func descriptiveLabel(language: ArmilLanguage = ArmilLanguageStore.current) -> String {
+        switch self {
+        case .readonly: return language.t("只读核验", "Readonly")
+        case .write: return language.t("可写委派", "Write Mode")
+        case .unknown: return language.t("权限模式待同步", "Permission mode syncing")
+        }
+    }
+}
+
+public extension CollaborationV3Policy {
+    /// Resolves strict 3-state permission mode for a delegation or start approval.
+    /// - Returns `.write` when `approval.kind == "write_delegation"` or `delegation.mode == "write"`.
+    /// - Returns `.readonly` ONLY when `delegation.mode == "readonly"` is explicitly confirmed.
+    /// - Returns `.unknown` otherwise so callers MUST disable approval and sync details first.
+    static func resolvedPermissionMode(
+        approval: DelegationPendingApproval? = nil,
+        delegation: CollaborationDelegation?
+    ) -> DelegationPermissionMode {
+        if approval?.kind == "write_delegation" {
+            return .write
+        }
+        switch delegation?.mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "write":
+            return .write
+        case "readonly":
+            return .readonly
+        default:
+            return .unknown
+        }
+    }
+}
+
+// MARK: - Unified iOS Collaboration Dock, Single-Slot Action Queue & Sub-Agent Grouping
+
+public enum CollaborationBadgeTone: Equatable, Sendable {
+    case neutral
+    case accent
+    case stop
+}
+
+public struct CollaborationBadgeSpec: Equatable, Sendable {
+    public let title: String
+    public let tone: CollaborationBadgeTone
+
+    public init(title: String, tone: CollaborationBadgeTone) {
+        self.title = title
+        self.tone = tone
+    }
+}
+
+public struct CollaborationChainMetricItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let value: String
+    public let isAlert: Bool
+
+    public init(id: String, label: String, value: String, isAlert: Bool = false) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.isAlert = isAlert
+    }
+}
+
+public struct SubAgentAvatarSpec: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let agentId: String?
+    public let engine: String?
+
+    public init(id: String, agentId: String?, engine: String?) {
+        self.id = id
+        self.agentId = agentId
+        self.engine = engine
+    }
+}
+
+/// Distills a session's collaboration state into a single-line header dock summary with AT MOST ONE
+/// highest-priority status badge so iOS never stacks 3–4 competing tags in a horizontal header bar.
+public struct CollaborationDockSummary: Equatable, Sendable {
+    public let activeCount: Int
+    public let totalCount: Int
+    public let pendingApprovalCount: Int
+    public let hasTakeover: Bool
+    public let headline: String
+    public let primaryBadge: CollaborationBadgeSpec?
+    public let avatars: [SubAgentAvatarSpec]
+
+    public static func build(
+        session: CockpitSession,
+        collab: SessionCollaborationState,
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> CollaborationDockSummary {
+        let delegations = collab.delegations
+        let activeCount = delegations.filter(\.isActive).count
+        let totalCount = delegations.count
+        let pendingCount = collab.pendingApprovals.count
+        let hasTakeover = delegations.contains(where: {
+            $0.task?.isUserOwned == true && $0.deliveredToParent != true && $0.task?.waived != true
+        })
+        let attention = CollaborationV3Policy.primaryAttention(for: session)
+
+        // Single highest-priority badge (strictly 1 badge max to prevent horizontal crowding)
+        let primaryBadge: CollaborationBadgeSpec? = {
+            if pendingCount > 0 {
+                return CollaborationBadgeSpec(
+                    title: language.t("待审批 \(pendingCount)", "\(pendingCount) Pending"),
+                    tone: .stop
+                )
+            }
+            if let attention, attention.isUrgentStop {
+                return CollaborationBadgeSpec(
+                    title: attention.badgeTitle(language: language),
+                    tone: .stop
+                )
+            }
+            if collab.hasDeliveryGap {
+                return CollaborationBadgeSpec(
+                    title: language.t("待补齐交付", "Delivery Gap"),
+                    tone: .stop
+                )
+            }
+            if let attention {
+                let tone: CollaborationBadgeTone = {
+                    switch attention {
+                    case .delegationStart, .heldTask, .blocked:
+                        return .stop
+                    case .userTakeover:
+                        return .accent
+                    case .stopUnconfirmed, .loopDetected, .readonlyBreach:
+                        return .stop
+                    }
+                }()
+                return CollaborationBadgeSpec(
+                    title: attention.badgeTitle(language: language),
+                    tone: tone
+                )
+            }
+            if hasTakeover {
+                return CollaborationBadgeSpec(
+                    title: language.t("由你接管", "Taken Over"),
+                    tone: .accent
+                )
+            }
+            if collab.limitReached {
+                return CollaborationBadgeSpec(
+                    title: language.t("已达上限", "Limit Reached"),
+                    tone: .stop
+                )
+            }
+            if collab.paused {
+                return CollaborationBadgeSpec(
+                    title: language.t("已暂停", "Paused"),
+                    tone: .neutral
+                )
+            }
+            return nil
+        }()
+
+        let headline: String = {
+            if totalCount == 0 {
+                return language.t("自主协作", "Collaboration")
+            }
+            if activeCount > 0 {
+                return language.t("协作 · \(activeCount)/\(totalCount) 运行中", "Subtasks · \(activeCount)/\(totalCount) active")
+            }
+            return language.t("协作 · \(totalCount) 个子任务", "Subtasks · \(totalCount)")
+        }()
+
+        // Deduplicated avatars (active/pending first, max 3)
+        let prioritized = delegations.sorted { lhs, rhs in
+            let lScore = (lhs.startApprovalStatus == "pending" ? 0 : (lhs.isActive ? 1 : 2))
+            let rScore = (rhs.startApprovalStatus == "pending" ? 0 : (rhs.isActive ? 1 : 2))
+            return lScore < rScore
+        }
+        var seenKeys: Set<String> = []
+        var avatars: [SubAgentAvatarSpec] = []
+        for item in prioritized {
+            let key = item.agentId ?? item.engine ?? item.id
+            if seenKeys.insert(key).inserted {
+                avatars.append(SubAgentAvatarSpec(id: key, agentId: item.agentId, engine: item.engine))
+                if avatars.count >= 3 { break }
+            }
+        }
+        if avatars.isEmpty {
+            for pending in collab.pendingApprovals {
+                let key = pending.agentId ?? pending.engine ?? pending.id
+                if seenKeys.insert(key).inserted {
+                    avatars.append(SubAgentAvatarSpec(id: key, agentId: pending.agentId, engine: pending.engine))
+                    if avatars.count >= 3 { break }
+                }
+            }
+        }
+
+        return CollaborationDockSummary(
+            activeCount: activeCount,
+            totalCount: totalCount,
+            pendingApprovalCount: pendingCount,
+            hasTakeover: hasTakeover,
+            headline: headline,
+            primaryBadge: primaryBadge,
+            avatars: avatars
+        )
+    }
+}
+
+/// Unified single-slot bottom dock item for `LiveChatView`.
+/// Prevents main approvals, child delegation approvals, V3 attentions, and structured questions
+/// from stacking on top of each other and crushing the chat transcript.
+public enum ChatInlineActionItem: Equatable, Identifiable, Sendable {
+    case mainApproval(PendingApproval)
+    case childQuestion(DelegationPendingApproval, PendingQuestion)
+    case childApproval(DelegationPendingApproval)
+    case v3Attention(CollaborationV3Attention)
+    case mainQuestion(PendingQuestion)
+
+    public var id: String {
+        switch self {
+        case .mainApproval(let a): return "main-approval:\(a.requestId)"
+        case .childQuestion(let ca, _): return "child-question:\(ca.childStageId):\(ca.attempt):\(ca.approvalId)"
+        case .childApproval(let ca): return "child-approval:\(ca.childStageId):\(ca.attempt):\(ca.approvalId):\(ca.delegationId ?? ""):\(ca.kind ?? "")"
+        case .v3Attention(let att): return "v3-attention:\(att.id)"
+        case .mainQuestion(let q): return "main-question:\(q.requestId)"
+        }
+    }
+
+    /// Full session- and attempt-scoped identity isolating SwiftUI state (`QuestionCard`, `ConfirmRail`, deny form)
+    /// whenever switching between requests or across execution attempts.
+    public func stableIdentity(for session: CockpitSession) -> String {
+        switch self {
+        case .mainApproval(let a):
+            return "main-approval:\(session.workItemId):\(session.stageId):\(session.attempts):\(a.requestId)"
+        case .childQuestion(let ca, _):
+            return "child-question:\(session.workItemId):\(ca.childStageId):\(ca.attempt):\(ca.approvalId)"
+        case .childApproval(let ca):
+            let matched = ca.delegationId.flatMap { did in
+                session.collaboration?.delegations.first(where: { $0.id == did })
+            }
+            let ver = matched?.task.map { "v\($0.revision)-r\($0.runNo)-a\($0.attemptNo)" } ?? "v0"
+            return "child-approval:\(session.workItemId):\(ca.childStageId):\(ca.attempt):\(ca.approvalId):\(ca.delegationId ?? ""):\(ca.kind ?? ""):\(ver)"
+        case .v3Attention(let att):
+            let matched = att.delegationId.flatMap { did in
+                session.collaboration?.delegations.first(where: { $0.id == did })
+            }
+            let ver = matched?.task.map { "v\($0.revision)-r\($0.runNo)-a\($0.attemptNo)" } ?? "v0"
+            return "v3-attention:\(session.workItemId):\(att.id):\(ver)"
+        case .mainQuestion(let q):
+            return "main-question:\(session.workItemId):\(session.stageId):\(session.attempts):\(q.requestId)"
+        }
+    }
+
+    public static func buildQueue(for session: CockpitSession) -> [ChatInlineActionItem] {
+        var items: [ChatInlineActionItem] = []
+
+        if let mainApproval = session.pendingApproval {
+            items.append(.mainApproval(mainApproval))
+        }
+
+        let childApprovals = session.collaboration?.pendingApprovals ?? []
+        var coveredStartDelegationIds: Set<String> = []
+        for child in childApprovals {
+            if child.isStartApproval, let delId = child.delegationId {
+                coveredStartDelegationIds.insert(delId)
+            }
+            if let q = child.asPendingQuestion {
+                items.append(.childQuestion(child, q))
+            } else {
+                items.append(.childApproval(child))
+            }
+        }
+
+        // Surface high-priority V3 attention inline ONLY when not already covered by `pendingApprovals`
+        // (prevents duplicate start-approval cards).
+        if let attention = CollaborationV3Policy.primaryAttention(for: session) {
+            let shouldSurface: Bool = {
+                switch attention {
+                case .delegationStart(let id, _, _):
+                    return !coveredStartDelegationIds.contains(id)
+                case .heldTask, .stopUnconfirmed, .readonlyBreach, .loopDetected:
+                    return true
+                case .userTakeover, .blocked:
+                    // Surfaced cleanly in the top CollaborationDockBar without crowding the composer
+                    return false
+                }
+            }()
+            if shouldSurface {
+                items.append(.v3Attention(attention))
+            }
+        }
+
+        if let question = session.pendingQuestion {
+            items.append(.mainQuestion(question))
+        }
+
+        return items
+    }
+}
+
+public enum DelegationDisplaySectionKind: String, CaseIterable, Equatable, Identifiable, Sendable {
+    case needsAction
+    case active
+    case finished
+
+    public var id: String { rawValue }
+
+    public func title(language: ArmilLanguage = ArmilLanguageStore.current) -> String {
+        switch self {
+        case .needsAction: return language.t("待处理", "Needs Action")
+        case .active: return language.t("运行中", "Active")
+        case .finished: return language.t("已结束", "Completed")
+        }
+    }
+}
+
+public struct DelegationDisplaySection: Equatable, Identifiable, Sendable {
+    public let kind: DelegationDisplaySectionKind
+    public let items: [CollaborationDelegation]
+
+    public var id: String { kind.rawValue }
+
+    public init(kind: DelegationDisplaySectionKind, items: [CollaborationDelegation]) {
+        self.kind = kind
+        self.items = items
+    }
+}
+
+public enum DelegationListGrouping {
+    /// Groups sub-agents by actionable urgency so pending/held/breached/takeover sub-agents
+    /// always surface at the top of `SubtasksOverviewSheet` instead of getting buried.
+    public static func group(
+        delegations: [CollaborationDelegation],
+        pendingApprovals: [DelegationPendingApproval] = []
+    ) -> [DelegationDisplaySection] {
+        let pendingDelegationIds = Set(pendingApprovals.compactMap(\.delegationId))
+        let pendingChildStageIds = Set(pendingApprovals.map(\.childStageId).filter { !$0.isEmpty })
+
+        var needsAction: [CollaborationDelegation] = []
+        var active: [CollaborationDelegation] = []
+        var finished: [CollaborationDelegation] = []
+
+        for item in delegations {
+            let lower = item.status.lowercased()
+            let hasHold = !(item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasBreach = item.deliveredToParent != true && !(item.readonlyBreachFiles?.isEmpty ?? true)
+            let isTakenOverUndelivered = item.task?.isUserOwned == true && item.deliveredToParent != true && item.task?.waived != true
+            let matchesPendingApproval = pendingDelegationIds.contains(item.id)
+                || (item.childStageId.map { pendingChildStageIds.contains($0) } ?? false)
+
+            let requiresAttention = item.task?.waived != true && (
+                item.startApprovalStatus == "pending"
+                || lower == "stop_unconfirmed"
+                || hasHold
+                || hasBreach
+                || isTakenOverUndelivered
+                || matchesPendingApproval
+            )
+
+            if requiresAttention {
+                needsAction.append(item)
+            } else if item.isActive {
+                active.append(item)
+            } else {
+                finished.append(item)
+            }
+        }
+
+        var result: [DelegationDisplaySection] = []
+        if !needsAction.isEmpty {
+            result.append(DelegationDisplaySection(kind: .needsAction, items: needsAction))
+        }
+        if !active.isEmpty {
+            result.append(DelegationDisplaySection(kind: .active, items: active))
+        }
+        if !finished.isEmpty {
+            result.append(DelegationDisplaySection(kind: .finished, items: finished))
+        }
+        return result
     }
 }
 

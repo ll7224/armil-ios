@@ -76,67 +76,68 @@ public struct ApprovalCard: View {
                     .foregroundStyle(ArmilColors.textSecondary)
             }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
-                    if let summary = approval.summary, !summary.isEmpty {
-                        Text(summary)
-                            .font(ArmilTypography.bodyLg)
-                            .foregroundStyle(ArmilColors.textPrimary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+            VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: ArmilSpacing.sm) {
+                        if let summary = approval.summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(ArmilTypography.bodyLg)
+                                .foregroundStyle(ArmilColors.textPrimary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
 
-                    if !approval.safetyHits.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(approval.safetyHits.enumerated()), id: \.offset) { _, hit in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        ArmilTag(hit.label.isEmpty ? hit.code : hit.label, tone: .stop)
-                                        if let target = hit.matchedTarget, !target.isEmpty {
-                                            Text(target)
-                                                .font(ArmilTypography.code)
-                                                .foregroundStyle(ArmilColors.stop)
-                                                .lineLimit(1)
+                        if !approval.safetyHits.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(approval.safetyHits.enumerated()), id: \.offset) { _, hit in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            ArmilTag(hit.label.isEmpty ? hit.code : hit.label, tone: .stop)
+                                            if let target = hit.matchedTarget, !target.isEmpty {
+                                                Text(target)
+                                                    .font(ArmilTypography.code)
+                                                    .foregroundStyle(ArmilColors.stop)
+                                                    .lineLimit(1)
+                                            }
                                         }
-                                    }
-                                    if !hit.reason.isEmpty {
-                                        Text(hit.reason)
-                                            .font(ArmilTypography.body)
-                                            .foregroundStyle(ArmilColors.textPrimary)
+                                        if !hit.reason.isEmpty {
+                                            Text(hit.reason)
+                                                .font(ArmilTypography.body)
+                                                .foregroundStyle(ArmilColors.textPrimary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        .padding(ArmilSpacing.sm)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                .fill(ArmilColors.stopSoft)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                .strokeBorder(ArmilColors.stop.opacity(0.4), lineWidth: 1)
-                        )
-                    }
-
-                    if let command = approval.command, !command.isEmpty {
-                        Text(command)
-                            .font(ArmilTypography.code)
-                            .foregroundStyle(ArmilColors.textPrimary)
-                            .textSelection(.enabled)
+                            .padding(ArmilSpacing.xs)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(ArmilSpacing.sm)
                             .background(
-                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                    .fill(ArmilColors.canvas)
+                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                    .fill(ArmilColors.stopSoft)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
-                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
-                            )
+                        }
+
+                        if let command = approval.command, !command.isEmpty {
+                            Text(command)
+                                .font(ArmilTypography.code)
+                                .foregroundStyle(ArmilColors.textPrimary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(ArmilSpacing.sm)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                        .fill(ArmilColors.surface)
+                                )
+                        }
                     }
                 }
+                .frame(maxHeight: .infinity)
             }
-            .frame(maxHeight: .infinity)
+            .padding(ArmilSpacing.sm)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                    .fill(ArmilColors.canvas)
+            )
 
             if showDenyComposer {
                 VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
