@@ -87,10 +87,10 @@ Revokes the calling device's own token immediately when user taps **Unpair This 
 | Method & Path | Purpose |
 |---|---|
 | `GET /api/v1/cockpit?history=summary&limit=10` | Full cockpit snapshot: local projects, available agents/engines/models, and session items (last `limit` rounds per session) |
-| `GET /api/v1/cockpit/sessions/:workItemId` | Latest single-session snapshot |
-| `GET /api/v1/cockpit/sessions/:workItemId/stream` | SSE stream for a single active session |
+| `GET /api/v1/cockpit/sessions/:id` | Latest single-session snapshot (`:id` accepts either `workItemId` or `stageId`) |
+| `GET /api/v1/cockpit/sessions/:id/stream` | SSE stream for a single active session (`:id` accepts either `workItemId` or `stageId`) |
 | `GET /api/v1/events` | Global SSE event stream (`Last-Event-ID` header supported for resume) |
-| `GET /api/v1/stages/:stageId/session-history?beforeRound=N` | Paginate earlier turns for foldable history creases |
+| `GET /api/v1/stages/:stageId/session-history?attempt=N&beforeRound=M` | Paginate earlier turns for foldable history creases (`attempt` recommended for optimistic concurrency; defaults to latest attempt if omitted) |
 | `GET /api/v1/cockpit/slash-catalog` | Available `/` slash commands per engine |
 
 ---
