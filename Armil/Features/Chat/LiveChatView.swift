@@ -14,9 +14,8 @@ public struct LiveChatView: View {
 
     @State private var composerText: String = ""
     @State private var uploadedAttachments: [AttachmentUploadResponse] = []
-    @State private var extraEarlierTurns: [SessionTurn] = []
-    @State private var hasMoreEarlierOverride: Bool? = nil
-    @State private var visibleTurnLimit: Int = 8
+    @State private var paginationState = LiveChatPaginationState()
+    @State private var viewAuthGeneration: UInt64 = 0
     @State private var hasRequestedInitialLoad: Bool = false
     @State private var isLoadingEarlier: Bool = false
     @State private var isSendingMessage: Bool = false
@@ -66,9 +65,13 @@ public struct LiveChatView: View {
 
                     // Turn History Stream (opens anchored at bottom with windowed rendering for instant first paint)
                     let allTurns = mergedTurns(for: session)
-                    let hiddenCachedCount = max(0, allTurns.count - visibleTurnLimit)
-                    let displayedTurns = hiddenCachedCount > 0 ? Array(allTurns.suffix(visibleTurnLimit)) : allTurns
-                    let canLoadEarlier = hasMoreEarlierOverride ?? session.hasMoreHistory
+                    let hiddenCachedCount = max(0, allTurns.count - paginationState.visibleTurnLimit)
+                    let displayedTurns = hiddenCachedCount > 0 ? Array(allTurns.suffix(paginationState.visibleTurnLimit)) : allTurns
+                    let baseHasEarlier = paginationState.hasMoreEarlierOverride ?? session.hasMoreHistory
+                    let canLoadEarlier = SessionTurnMerger.nextBeforeRoundForGapOrEarlier(
+                        turns: allTurns,
+                        hasMoreHistory: baseHasEarlier
+                    ) != nil
                     let isLoadingSession = appState.isSessionLoading(workItemId)
                         || (!hasRequestedInitialLoad && !appState.hasHydratedSession(workItemId) && !appState.isOffline)
                     let scrollToken = "\(allTurns.last?.round ?? 0)-\(allTurns.last?.events.count ?? 0)-\(allTurns.last?.events.last?.text.count ?? 0)-\(session.status.rawValue)-\(isSendingMessage)"
@@ -166,7 +169,7 @@ public struct LiveChatView: View {
                                 VStack(alignment: .leading, spacing: ArmilSpacing.md) {
                                     if hiddenCachedCount > 0 {
                                         Button {
-                                            visibleTurnLimit += 10
+                                            paginationState.visibleTurnLimit += 10
                                         } label: {
                                             HStack(spacing: ArmilSpacing.xs) {
                                                 Image(systemName: "clock.arrow.circlepath")
@@ -427,6 +430,7 @@ public struct LiveChatView: View {
                         },
                         onSendMessage: { body, attachmentIds in
                             guard !isSendingMessage else { return }
+                            let capturedGen = viewAuthGeneration
                             isSendingMessage = true
                             Task {
                                 defer { isSendingMessage = false }
@@ -435,15 +439,16 @@ public struct LiveChatView: View {
                                     body: body,
                                     attachments: attachmentIds
                                 )
-                                if ok {
+                                if ok && appState.sessionAuthGeneration == capturedGen {
                                     composerText = ""
                                     uploadedAttachments = []
-                                    appState.clearDraft(for: workItemId)
+                                    appState.clearDraft(for: workItemId, authGen: capturedGen)
                                 }
                             }
                         },
                         onInvokeSlash: { name, args in
                             guard !isSendingMessage else { return }
+                            let capturedGen = viewAuthGeneration
                             isSendingMessage = true
                             Task {
                                 defer { isSendingMessage = false }
@@ -452,9 +457,9 @@ public struct LiveChatView: View {
                                     name: name,
                                     args: args
                                 )
-                                if ok {
+                                if ok && appState.sessionAuthGeneration == capturedGen {
                                     composerText = ""
-                                    appState.clearDraft(for: workItemId)
+                                    appState.clearDraft(for: workItemId, authGen: capturedGen)
                                 }
                             }
                         }
@@ -483,15 +488,19 @@ public struct LiveChatView: View {
         .navigationTitle(appState.session(by: workItemId)?.callsign ?? appState.t("对话", "Chat"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            viewAuthGeneration = appState.sessionAuthGeneration
             let restoredDraft = appState.draftText(for: workItemId)
             if !appState.chatDraftPrefill.isEmpty {
                 composerText = ChatDraftStore.mergedDraft(existing: restoredDraft, prefill: appState.chatDraftPrefill)
-                appState.saveDraft(composerText, for: workItemId)
+                appState.saveDraft(composerText, for: workItemId, authGen: viewAuthGeneration)
                 appState.chatDraftPrefill = ""
             } else if composerText.isEmpty && !restoredDraft.isEmpty {
                 composerText = restoredDraft
             }
             appState.startSessionStream(workItemId: workItemId)
+            if let initial = appState.session(by: workItemId) {
+                paginationState.reconcile(executionKey: "\(initial.stageId):\(initial.attempts)")
+            }
             Task {
                 await appState.refreshSingleSession(workItemId: workItemId)
                 if let latest = appState.session(by: workItemId),
@@ -507,22 +516,29 @@ public struct LiveChatView: View {
             }
         }
         .onChange(of: composerText) { _, newValue in
+            let capturedGen = viewAuthGeneration
             draftSaveTask?.cancel()
             draftSaveTask = Task {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard !Task.isCancelled else { return }
-                appState.saveDraft(newValue, for: workItemId)
+                appState.saveDraft(newValue, for: workItemId, authGen: capturedGen)
             }
         }
         .onChange(of: appState.chatDraftPrefill) { _, newPrefill in
             guard !newPrefill.isEmpty else { return }
             composerText = ChatDraftStore.mergedDraft(existing: composerText, prefill: newPrefill)
-            appState.saveDraft(composerText, for: workItemId)
+            appState.saveDraft(composerText, for: workItemId, authGen: viewAuthGeneration)
             appState.chatDraftPrefill = ""
+        }
+        .onChange(of: {
+            guard let s = appState.session(by: workItemId) else { return "" }
+            return "\(s.stageId):\(s.attempts)"
+        }()) { _, newKey in
+            paginationState.reconcile(executionKey: newKey)
         }
         .onDisappear {
             draftSaveTask?.cancel()
-            appState.saveDraft(composerText, for: workItemId)
+            appState.saveDraft(composerText, for: workItemId, authGen: viewAuthGeneration)
             appState.stopSessionStream()
         }
     }
@@ -1012,24 +1028,35 @@ public struct LiveChatView: View {
     }
 
     private func mergedTurns(for session: CockpitSession) -> [SessionTurn] {
-        var byRound: [Int: SessionTurn] = [:]
-        for turn in extraEarlierTurns {
-            byRound[turn.round] = turn
-        }
-        for turn in session.turns {
-            byRound[turn.round] = turn
-        }
-        return byRound.values.sorted(by: { $0.round < $1.round })
+        paginationState.mergedTurns(for: session)
     }
 
     private func loadEarlier(session: CockpitSession) async {
+        let startKey = "\(session.stageId):\(session.attempts)"
+        paginationState.reconcile(executionKey: startKey)
         isLoadingEarlier = true
         defer { isLoadingEarlier = false }
-        let earliestRound = mergedTurns(for: session).map(\.round).min() ?? 1
-        if let response = await appState.loadEarlierTurns(session: session, beforeRound: earliestRound) {
-            extraEarlierTurns.append(contentsOf: response.turns)
-            visibleTurnLimit += response.turns.count
-            hasMoreEarlierOverride = response.hasMore && !response.turns.isEmpty
+        let currentTurns = mergedTurns(for: session)
+        let baseHasEarlier = paginationState.hasMoreEarlierOverride ?? session.hasMoreHistory
+        let beforeRound = SessionTurnMerger.nextBeforeRoundForGapOrEarlier(
+            turns: currentTurns,
+            hasMoreHistory: baseHasEarlier
+        ) ?? (currentTurns.map(\.round).min() ?? 1)
+        if let response = await appState.loadEarlierTurns(session: session, beforeRound: beforeRound) {
+            // Reject late pagination responses if stage or attempt switched while the request was in flight.
+            let liveKey: String = {
+                guard let live = appState.session(by: workItemId) else { return "" }
+                return "\(live.stageId):\(live.attempts)"
+            }()
+            guard liveKey == startKey else { return }
+            paginationState.extraEarlierTurns.append(contentsOf: response.turns)
+            paginationState.visibleTurnLimit += response.turns.count
+            let nextTurns = mergedTurns(for: appState.session(by: workItemId) ?? session)
+            let stillHasGap = SessionTurnMerger.nextBeforeRoundForGapOrEarlier(
+                turns: nextTurns,
+                hasMoreHistory: false
+            ) != nil
+            paginationState.hasMoreEarlierOverride = stillHasGap || (response.hasMore && !response.turns.isEmpty)
         }
     }
 }

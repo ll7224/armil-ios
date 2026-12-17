@@ -107,6 +107,9 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
             case .approval(let approval):
                 eventKind = "approval"
                 uniqueToken = "approval:\(session.workItemId):\(approval.requestId)"
+            case .syncingApproval:
+                // Wait until authoritative approval payload with a real requestId arrives.
+                return nil
             case .delegationApproval(let child):
                 eventKind = child.isStartApproval ? "delegation_start" : "delegation_approval"
                 uniqueToken = "delegation:\(session.workItemId):\(child.id):\(child.kind ?? "approval")"
