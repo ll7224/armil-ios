@@ -55,10 +55,26 @@ public struct DelegationInspectorSheet: View {
     }
 
     private var currentDelegation: CollaborationDelegation? {
-        if let fromDetail = detail?.delegation {
-            return fromDetail
+        let fromDetail = detail?.delegation
+        let fromParent = parentSession?.collaboration?.delegations.first(where: { $0.id == delegationId })
+        let chosen: CollaborationDelegation?
+        if let fromDetail, let fromParent {
+            let detailVer = (fromDetail.task?.revision ?? 0, fromDetail.task?.runNo ?? 0, fromDetail.task?.attemptNo ?? 0)
+            let parentVer = (fromParent.task?.revision ?? 0, fromParent.task?.runNo ?? 0, fromParent.task?.attemptNo ?? 0)
+            if parentVer > detailVer {
+                chosen = fromParent
+            } else if parentVer == detailVer,
+                      fromDetail.startApprovalStatus == "pending",
+                      fromParent.startApprovalStatus != "pending" {
+                chosen = fromParent
+            } else {
+                chosen = fromDetail
+            }
+        } else {
+            chosen = fromDetail ?? fromParent
         }
-        return parentSession?.collaboration?.delegations.first(where: { $0.id == delegationId })
+        guard let chosen else { return nil }
+        return appState.sanitizedDelegation(chosen, workItemId: workItemId)
     }
 
     private var isReadOnly: Bool {

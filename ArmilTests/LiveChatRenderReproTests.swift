@@ -63,7 +63,7 @@ private final class DelayedSessionMockAPI: ArmilAPIClientProtocol, @unchecked Se
     func pauseGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int) async throws {}
     func resumeGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int) async throws {}
     func clearGoal(endpoint: ValidatedEndpoint, token: String, stageId: String, attempt: Int, confirmInterrupt: Bool) async throws {}
-    func setCollaboration(endpoint: ValidatedEndpoint, token: String, stageId: String, enabled: Bool?, strategy: CollaborationStrategy?) async throws -> CollaborationPatchResponse {
+    func setCollaboration(endpoint: ValidatedEndpoint, token: String, stageId: String, enabled: Bool?, strategy: CollaborationStrategy?, strategyScope: String?, reviewers: [CollaborationReviewerSpec]?) async throws -> CollaborationPatchResponse {
         CollaborationPatchResponse(collaboration: nil)
     }
     func setCollaborationPaused(endpoint: ValidatedEndpoint, token: String, stageId: String, paused: Bool) async throws -> CollaborationPatchResponse? { nil }

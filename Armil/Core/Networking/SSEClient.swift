@@ -71,7 +71,7 @@ public enum SSEStreamMessage: Equatable, Sendable {
 public actor SSEClient {
     private let customSession: URLSession?
     private var session: URLSession
-    private var lastEventId: String?
+    private var lastEventIdsByPath: [String: String] = [:]
 
     public init(session: URLSession? = nil) {
         self.customSession = session
@@ -106,21 +106,43 @@ public actor SSEClient {
         }
     }
 
-    public func resetLastEventId() {
-        lastEventId = nil
+    public func resetLastEventId(for path: String? = nil) {
+        if let path {
+            lastEventIdsByPath.removeValue(forKey: path)
+        } else {
+            lastEventIdsByPath.removeAll()
+        }
     }
 
-    public func currentLastEventId() -> String? {
-        lastEventId
+    public func seedLastEventId(_ id: String?, for path: String = "/api/v1/events") {
+        guard let id, !id.isEmpty else {
+            lastEventIdsByPath.removeValue(forKey: path)
+            return
+        }
+        // Only advance numeric cursors monotonically so stale responses never rewind Last-Event-ID.
+        if let existing = lastEventIdsByPath[path],
+           let existingNum = Int(existing),
+           let nextNum = Int(id),
+           nextNum <= existingNum {
+            return
+        }
+        lastEventIdsByPath[path] = id
     }
 
-    /// Streams SSE events with exponential backoff reconnection and `Last-Event-ID` resume.
+    public func currentLastEventId(for path: String = "/api/v1/events") -> String? {
+        lastEventIdsByPath[path]
+    }
+
+    /// Streams SSE events with exponential backoff reconnection and isolated per-path `Last-Event-ID` resume.
+    /// Reads raw bytes (splitting on `\n` and preserving empty-line delimiters) because Foundation's
+    /// `AsyncBytes.lines` skips blank lines (`\n\n`) and would otherwise swallow all SSE events.
     /// Stops immediately on `401 Unauthorized` / `DEVICE_TOKEN_REVOKED` or task cancellation.
     public func stream(
         endpoint: ValidatedEndpoint,
         token: String,
         path: String = "/api/v1/events",
-        maxBackoffSeconds: Double = 30.0
+        maxBackoffSeconds: Double = 30.0,
+        trackLastEventId: Bool = true
     ) -> AsyncStream<SSEStreamMessage> {
         AsyncStream { continuation in
             let task = Task {
@@ -142,7 +164,7 @@ public actor SSEClient {
                         request.cachePolicy = .reloadIgnoringLocalCacheData
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                        if let resumeId = self.lastEventId, !resumeId.isEmpty {
+                        if trackLastEventId, let resumeId = self.lastEventIdsByPath[path], !resumeId.isEmpty {
                             request.setValue(resumeId, forHTTPHeaderField: "Last-Event-ID")
                         }
 
@@ -167,13 +189,50 @@ public actor SSEClient {
                         continuation.yield(.connected)
 
                         var parser = SSEParser()
-                        for try await line in bytes.lines {
-                            if Task.isCancelled { break }
-                            if let event = parser.feedLine(line) {
-                                if let eventId = event.id {
-                                    self.lastEventId = eventId
+                        var lineBuffer: [UInt8] = []
+                        lineBuffer.reserveCapacity(1024)
+
+                        let handleEvent: (SSEEvent) -> Void = { event in
+                            if trackLastEventId {
+                                if event.event == "reset" {
+                                    if let latestSeq = Self.extractResetLatestSeq(from: event.data) {
+                                        self.lastEventIdsByPath[path] = String(latestSeq)
+                                    } else {
+                                        self.lastEventIdsByPath.removeValue(forKey: path)
+                                    }
+                                } else if let eventId = event.id, !eventId.isEmpty {
+                                    self.lastEventIdsByPath[path] = eventId
                                 }
-                                continuation.yield(.event(event))
+                            }
+                            continuation.yield(.event(event))
+                        }
+
+                        for try await byte in bytes {
+                            if Task.isCancelled { break }
+                            if byte == 0x0A { // LF '\n'
+                                if lineBuffer.last == 0x0D { // strip optional CR '\r'
+                                    lineBuffer.removeLast()
+                                }
+                                let line = String(decoding: lineBuffer, as: UTF8.self)
+                                lineBuffer.removeAll(keepingCapacity: true)
+                                if let event = parser.feedLine(line) {
+                                    handleEvent(event)
+                                }
+                            } else {
+                                lineBuffer.append(byte)
+                            }
+                        }
+
+                        if !Task.isCancelled, !lineBuffer.isEmpty {
+                            if lineBuffer.last == 0x0D {
+                                lineBuffer.removeLast()
+                            }
+                            let trailing = String(decoding: lineBuffer, as: UTF8.self)
+                            if let event = parser.feedLine(trailing) {
+                                handleEvent(event)
+                            }
+                            if let flushed = parser.feedLine("") {
+                                handleEvent(flushed)
                             }
                         }
                     } catch {
@@ -196,5 +255,19 @@ public actor SSEClient {
                 task.cancel()
             }
         }
+    }
+
+    private static func extractResetLatestSeq(from data: String) -> Int? {
+        guard let raw = data.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return nil
+        }
+        if let seq = obj["latestSeq"] as? Int {
+            return seq
+        }
+        if let seqNum = obj["latestSeq"] as? NSNumber {
+            return seqNum.intValue
+        }
+        return nil
     }
 }

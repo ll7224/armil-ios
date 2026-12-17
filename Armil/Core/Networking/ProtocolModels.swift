@@ -2651,7 +2651,17 @@ public struct PendingApproval: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        requestId = c.decodeFirst(String.self, forKeys: [.requestId, .id]) ?? UUID().uuidString
+        let rawId: String? = c.decodeFirst(String.self, forKeys: [.requestId, .id])
+            ?? c.decodeFirst(Int.self, forKeys: [.requestId, .id]).map(String.init)
+        guard let trimmedId = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedId.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "PendingApproval requires a non-empty server requestId/id"
+                )
+            )
+        }
+        requestId = trimmedId
         toolName = c.decodeFirst(String.self, forKeys: [.toolName, .tool, .name]) ?? "Tool"
         command = c.decodeFirst(String.self, forKeys: [.command])
         summary = c.decodeFirst(String.self, forKeys: [.summary, .message])
@@ -2790,7 +2800,17 @@ public struct PendingQuestion: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        requestId = c.decodeFirst(String.self, forKeys: [.requestId, .id]) ?? UUID().uuidString
+        let rawId: String? = c.decodeFirst(String.self, forKeys: [.requestId, .id])
+            ?? c.decodeFirst(Int.self, forKeys: [.requestId, .id]).map(String.init)
+        guard let trimmedId = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedId.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "PendingQuestion requires a non-empty server requestId/id"
+                )
+            )
+        }
+        requestId = trimmedId
         title = c.decodeFirst(String.self, forKeys: [.title])
         questions = c.decodeFirst([StructuredQuestionItem].self, forKeys: [.questions]) ?? []
         createdAt = c.decodeFirst(String.self, forKeys: [.createdAt])
@@ -3458,6 +3478,42 @@ public struct CollaborationTask: Codable, Equatable, Sendable {
         self.evidence = evidence
     }
 
+    /// Returns a copy with `hold` cleared (used exclusively by local start-approval tombstone sanitization
+    /// for the matching `(revision, runNo, attemptNo)` so `primaryAttention` does not resurface the same start hold).
+    public func clearingHold() -> CollaborationTask {
+        guard hold != nil else { return self }
+        return CollaborationTask(
+            revision: revision,
+            runNo: runNo,
+            attemptNo: attemptNo,
+            recoveries: recoveries,
+            policyRevision: policyRevision,
+            owner: owner,
+            origin: origin,
+            intent: intent,
+            expected: expected,
+            locks: locks,
+            slot: slot,
+            reviewKey: reviewKey,
+            route: route,
+            minProtection: minProtection,
+            relayStopped: relayStopped,
+            hold: nil,
+            stopping: stopping,
+            waived: waived,
+            startedCount: startedCount,
+            lastAction: lastAction,
+            lastFault: lastFault,
+            findings: findings,
+            supplements: supplements,
+            approvedRevision: approvedRevision,
+            safeToRepeat: safeToRepeat,
+            recoveryReserved: recoveryReserved,
+            stopped: stopped,
+            evidence: evidence
+        )
+    }
+
     enum CodingKeys: String, CodingKey {
         case revision, runNo, attemptNo, recoveries, policyRevision, owner, origin
         case intent, expected, locks, slot, reviewKey, route, minProtection
@@ -3725,6 +3781,16 @@ public struct DelegationDetailResponse: Codable, Equatable, Sendable {
         }
         try c.encodeIfPresent(chainSummary, forKey: .chainSummary)
     }
+
+    public func updating(delegation: CollaborationDelegation) -> DelegationDetailResponse {
+        DelegationDetailResponse(
+            delegation: delegation,
+            childSession: childSession,
+            attempts: attempts,
+            controls: controls,
+            chainSummary: chainSummary
+        )
+    }
 }
 
 public struct DelegationActionResponse: Codable, Equatable, Sendable {
@@ -3860,6 +3926,49 @@ public struct CollaborationDelegation: Codable, Equatable, Identifiable, Sendabl
         return statusDisplayTitle
     }
 
+    /// Returns a copy with pending start approval (and its start hold, if present) cleared locally
+    /// while a confirmed or in-flight start-approval decision is settling.
+    public func withStartApprovalResolved() -> CollaborationDelegation {
+        let hadPendingStart = startApprovalStatus == "pending"
+        guard hadPendingStart else { return self }
+        return CollaborationDelegation(
+            id: id,
+            childWorkItemId: childWorkItemId,
+            childStageId: childStageId,
+            chainId: chainId,
+            attempt: attempt,
+            agentId: agentId,
+            engine: engine,
+            model: model,
+            targetModel: targetModel,
+            targetEffort: targetEffort,
+            role: role,
+            mode: mode,
+            title: title,
+            instruction: instruction,
+            triggerReason: triggerReason,
+            status: status,
+            summary: summary,
+            conclusion: conclusion,
+            error: error,
+            livePreview: livePreview,
+            startApprovalStatus: nil,
+            startApprovalReason: startApprovalReason,
+            readonlyVerification: readonlyVerification,
+            readonlyBreachFiles: readonlyBreachFiles,
+            changedFilesCount: changedFilesCount,
+            deliveredToParent: deliveredToParent,
+            deliveredAt: deliveredAt,
+            faultKind: faultKind,
+            execution: execution,
+            task: task?.clearingHold(),
+            createdAt: createdAt,
+            startedAt: startedAt,
+            finishedAt: finishedAt,
+            updatedAt: updatedAt
+        )
+    }
+
     public init(
         id: String,
         childWorkItemId: String? = nil,
@@ -3952,8 +4061,17 @@ public struct CollaborationDelegation: Codable, Equatable, Identifiable, Sendabl
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let resolvedId = c.decodeFirst(String.self, forKeys: [.id, .delegationId]) ?? UUID().uuidString
-        id = resolvedId
+        let rawId: String? = c.decodeFirst(String.self, forKeys: [.id, .delegationId])
+            ?? c.decodeFirst(Int.self, forKeys: [.id, .delegationId]).map(String.init)
+        guard let trimmedId = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedId.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "CollaborationDelegation requires a non-empty server id/delegationId"
+                )
+            )
+        }
+        id = trimmedId
         childWorkItemId = c.decodeFirst(String.self, forKeys: [.childWorkItemId])
         childStageId = c.decodeFirst(String.self, forKeys: [.childStageId, .stageId])
         chainId = c.decodeFirst(String.self, forKeys: [.chainId])
@@ -4129,23 +4247,50 @@ public struct DelegationPendingApproval: Codable, Equatable, Identifiable, Senda
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let strId = c.decodeFirst(String.self, forKeys: [.approvalId, .requestId, .id]) {
-            approvalId = strId
-        } else if let intId = c.decodeFirst(Int.self, forKeys: [.approvalId, .requestId, .id]) {
-            approvalId = String(intId)
-        } else {
-            approvalId = UUID().uuidString
+        let decodedKind = c.decodeFirst(String.self, forKeys: [.kind])
+        let decodedDelegationId = c.decodeFirst(String.self, forKeys: [.delegationId])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isStartKind = decodedKind == "delegation_start" || decodedKind == "write_delegation"
+        if isStartKind, (decodedDelegationId?.isEmpty ?? true) {
+            // Start approvals MUST carry a real server delegationId; never fall back to approvalId
+            // (e.g. `start_del_v3_1` != `del_v3_1`) or dispatch a wrong V2/V3 control request.
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Start approval is missing a real server delegationId"
+                )
+            )
         }
+        let explicitId: String?
+        if let strId = c.decodeFirst(String.self, forKeys: [.approvalId, .requestId, .id])?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !strId.isEmpty {
+            explicitId = strId
+        } else if let intId = c.decodeFirst(Int.self, forKeys: [.approvalId, .requestId, .id]) {
+            explicitId = String(intId)
+        } else if isStartKind,
+                  let did = decodedDelegationId, !did.isEmpty {
+            explicitId = did
+        } else {
+            explicitId = nil
+        }
+        guard let resolvedApprovalId = explicitId, !resolvedApprovalId.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "DelegationPendingApproval is missing a real approvalId/requestId"
+                )
+            )
+        }
+        approvalId = resolvedApprovalId
         childStageId = c.decodeFirst(String.self, forKeys: [.childStageId, .stageId]) ?? ""
         attempt = c.decodeFirst(Int.self, forKeys: [.attempt, .childAttempt, .attempts]) ?? 1
-        delegationId = c.decodeFirst(String.self, forKeys: [.delegationId])
+        delegationId = (decodedDelegationId?.isEmpty == false) ? decodedDelegationId : nil
         delegationTitle = c.decodeFirst(String.self, forKeys: [.delegationTitle, .delegationSummary, .taskTitle, .title])
         agentId = c.decodeFirst(String.self, forKeys: [.agentId, .targetAgentId, .childAgentId, .engineId])
         engine = c.decodeFirst(String.self, forKeys: [.targetEngine, .engine])
         toolName = c.decodeFirst(String.self, forKeys: [.toolName, .tool, .name]) ?? "Tool"
         command = c.decodeFirst(String.self, forKeys: [.command, .detail])
         summary = c.decodeFirst(String.self, forKeys: [.summary, .message, .reason])
-        kind = c.decodeFirst(String.self, forKeys: [.kind])
+        kind = decodedKind
         questions = c.decodeFirst([StructuredQuestionItem].self, forKeys: [.questions]) ?? []
         safetyHits = (try? c.decodeIfPresent([SafetyRedlineHit].self, forKey: .safetyHits)) ?? []
         createdAt = c.decodeFirst(String.self, forKeys: [.at, .createdAt])
@@ -4309,6 +4454,9 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
     public let chainDelegationsUsed: Int?
     public let delegations: [CollaborationDelegation]
     public let pendingApprovals: [DelegationPendingApproval]
+    /// True when one or more pending delegations or child approvals lacked a real server ID during decode
+    /// and were skipped instead of fabricating a random UUID (triggers non-actionable `.syncingApproval` + resync).
+    public let hasUnidentifiedPendingItem: Bool
 
     public var hasDeliveryGap: Bool {
         !(deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -4329,7 +4477,8 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         blockedDetail: String? = nil,
         chainDelegationsUsed: Int? = nil,
         delegations: [CollaborationDelegation] = [],
-        pendingApprovals: [DelegationPendingApproval] = []
+        pendingApprovals: [DelegationPendingApproval] = [],
+        hasUnidentifiedPendingItem: Bool = false
     ) {
         self.deliveryGap = deliveryGap
         self.policy = policy
@@ -4346,6 +4495,96 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         self.chainDelegationsUsed = chainDelegationsUsed
         self.delegations = delegations
         self.pendingApprovals = pendingApprovals
+        self.hasUnidentifiedPendingItem = hasUnidentifiedPendingItem
+    }
+
+    public func applyingApprovalTombstones(_ keys: Set<ApprovalTombstoneKey>) -> SessionCollaborationState {
+        guard !keys.isEmpty else { return self }
+
+        let delegationsById = Dictionary(delegations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+
+        func matchesDelegationStart(
+            delegationId: String,
+            delegation: CollaborationDelegation?,
+            key: ApprovalTombstoneKey
+        ) -> Bool {
+            guard case .delegationStart(_, let keyDelegationId, let keyRev, let keyRun, let keyAtt) = key else {
+                return false
+            }
+            guard keyDelegationId == delegationId else { return false }
+            if let task = delegation?.task {
+                if let keyRev, task.revision != keyRev { return false }
+                if let keyRun, task.runNo != keyRun { return false }
+                if let keyAtt, task.attemptNo != keyAtt { return false }
+            }
+            return true
+        }
+
+        let filteredApprovals = pendingApprovals.filter { item in
+            if item.isStartApproval {
+                let targetDelegationId = item.delegationId ?? item.approvalId
+                let matchedDelegation = delegationsById[targetDelegationId]
+                let suppressed = keys.contains { key in
+                    matchesDelegationStart(
+                        delegationId: targetDelegationId,
+                        delegation: matchedDelegation,
+                        key: key
+                    )
+                }
+                return !suppressed
+            }
+            // Non-start child tool/question approvals MUST ONLY match `.childApproval` keys,
+            // never a `.delegationStart` tombstone for the same delegation.
+            let suppressed = keys.contains { key in
+                guard case .childApproval(_, let keyStageId, let keyAttempt, let keyApprovalId) = key else {
+                    return false
+                }
+                guard keyApprovalId == item.approvalId else { return false }
+                if !keyStageId.isEmpty && !item.childStageId.isEmpty && keyStageId != item.childStageId {
+                    return false
+                }
+                if let keyAttempt, keyAttempt != item.attempt {
+                    return false
+                }
+                return true
+            }
+            return !suppressed
+        }
+
+        var delegationsChanged = false
+        let sanitizedDelegations = delegations.map { delegation -> CollaborationDelegation in
+            guard delegation.startApprovalStatus == "pending" else { return delegation }
+            let suppressed = keys.contains { key in
+                matchesDelegationStart(delegationId: delegation.id, delegation: delegation, key: key)
+            }
+            if suppressed {
+                delegationsChanged = true
+                return delegation.withStartApprovalResolved()
+            }
+            return delegation
+        }
+
+        guard filteredApprovals.count != pendingApprovals.count || delegationsChanged else {
+            return self
+        }
+        return SessionCollaborationState(
+            deliveryGap: deliveryGap,
+            policy: policy,
+            activeChainId: activeChainId,
+            activeChainLimit: activeChainLimit,
+            activeChainSummary: activeChainSummary,
+            waitingForDelegations: waitingForDelegations,
+            envReady: envReady,
+            pendingRestartNotice: pendingRestartNotice,
+            paused: paused,
+            limitReached: limitReached,
+            blockedReason: blockedReason,
+            blockedDetail: blockedDetail,
+            chainDelegationsUsed: chainDelegationsUsed,
+            delegations: sanitizedDelegations,
+            pendingApprovals: filteredApprovals,
+            hasUnidentifiedPendingItem: hasUnidentifiedPendingItem
+        )
     }
 
     public init(
@@ -4414,8 +4653,69 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         } else {
             limitReached = false
         }
-        delegations = (try? c.decodeIfPresent([CollaborationDelegation].self, forKey: .delegations)) ?? []
-        pendingApprovals = (try? c.decodeIfPresent([DelegationPendingApproval].self, forKey: .pendingApprovals)) ?? []
+        struct SkippedElement: Decodable {
+            let startApprovalStatus: String?
+            let status: String?
+            let hold: String?
+            enum CodingKeys: String, CodingKey { case startApprovalStatus, status, task }
+            enum TaskKeys: String, CodingKey { case hold }
+            init(from decoder: Decoder) throws {
+                if let c = try? decoder.container(keyedBy: CodingKeys.self) {
+                    startApprovalStatus = try? c.decodeIfPresent(String.self, forKey: .startApprovalStatus)
+                    status = try? c.decodeIfPresent(String.self, forKey: .status)
+                    if let tc = try? c.nestedContainer(keyedBy: TaskKeys.self, forKey: .task) {
+                        hold = try? tc.decodeIfPresent(String.self, forKey: .hold)
+                    } else {
+                        hold = nil
+                    }
+                } else {
+                    startApprovalStatus = nil
+                    status = nil
+                    hold = nil
+                }
+            }
+            var looksPending: Bool {
+                startApprovalStatus == "pending"
+                    || (status ?? "").lowercased() == "pending"
+                    || !(hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            }
+        }
+
+        var sawUnidentifiedPending = false
+        if var delArr = try? c.nestedUnkeyedContainer(forKey: .delegations) {
+            var validDelegations: [CollaborationDelegation] = []
+            while !delArr.isAtEnd {
+                if let item = try? delArr.decode(CollaborationDelegation.self) {
+                    validDelegations.append(item)
+                } else if let skipped = try? delArr.decode(SkippedElement.self) {
+                    if skipped.looksPending {
+                        sawUnidentifiedPending = true
+                    }
+                } else {
+                    break
+                }
+            }
+            delegations = validDelegations
+        } else {
+            delegations = []
+        }
+
+        if var arr = try? c.nestedUnkeyedContainer(forKey: .pendingApprovals) {
+            var validApprovals: [DelegationPendingApproval] = []
+            while !arr.isAtEnd {
+                if let item = try? arr.decode(DelegationPendingApproval.self) {
+                    validApprovals.append(item)
+                } else if (try? arr.decode(SkippedElement.self)) != nil {
+                    sawUnidentifiedPending = true
+                } else {
+                    break
+                }
+            }
+            pendingApprovals = validApprovals
+        } else {
+            pendingApprovals = []
+        }
+        hasUnidentifiedPendingItem = sawUnidentifiedPending
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -4501,17 +4801,138 @@ public struct CollaborationPatchResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Strict decoder for SSE `session.snapshot` frames (`{ revision?, item: { workItem, stage, session } }`
+/// or an explicit session payload containing a real `workItem.id` / `workItemId`).
+/// Rejects partial/identity-less payloads (e.g. `{"revision":1}`) instead of fabricating a random `workItemId`.
+public struct SessionSnapshotEventPayload: Equatable, Sendable, Decodable {
+    public let revision: Int?
+    public let session: CockpitSession
+
+    private enum CodingKeys: String, CodingKey {
+        case revision, item, workItem, workItemId, id
+    }
+
+    private struct WorkItemIdProbe: Decodable {
+        let id: String?
+    }
+
+    private struct ItemProbe: Decodable {
+        let workItem: WorkItemIdProbe?
+        let workItemId: String?
+        let id: String?
+
+        var resolvedWorkItemId: String? {
+            if let wi = workItem?.id, !wi.isEmpty { return wi }
+            if let wi = workItemId, !wi.isEmpty { return wi }
+            if let id, !id.isEmpty { return id }
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try? c.decodeIfPresent(Int.self, forKey: .revision)
+
+        let explicitWorkItemId: String?
+        if c.contains(.item) {
+            let probe = try? c.decode(ItemProbe.self, forKey: .item)
+            explicitWorkItemId = probe?.resolvedWorkItemId
+        } else if let wi = try? c.decodeIfPresent(WorkItemIdProbe.self, forKey: .workItem),
+                  let id = wi.id, !id.isEmpty {
+            explicitWorkItemId = id
+        } else if let wi = c.decodeFirst(String.self, forKeys: [.workItemId, .id]), !wi.isEmpty {
+            explicitWorkItemId = wi
+        } else {
+            explicitWorkItemId = nil
+        }
+
+        guard let explicitWorkItemId, !explicitWorkItemId.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "session.snapshot payload is missing an explicit workItemId"
+                )
+            )
+        }
+
+        let decodedSession: CockpitSession
+        if c.contains(.item) {
+            decodedSession = try c.decode(CockpitSession.self, forKey: .item)
+        } else {
+            decodedSession = try CockpitSession(from: decoder)
+        }
+        guard decodedSession.workItemId == explicitWorkItemId else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Decoded session workItemId did not match explicit payload workItemId"
+                )
+            )
+        }
+        session = decodedSession
+    }
+}
+
 /// Decodes incremental SSE `session.patch` frames (including explicit `null` vs omitted keys).
 public struct SessionPatchEventPayload: Equatable, Sendable, Decodable {
+    public let revision: Int?
+    public let attempt: Int?
     public let workItemId: String?
     public let stageId: String?
+    public let status: SessionStatus?
+    public let hasCanAcceptPatch: Bool
+    public let canAccept: Bool?
+    public let hasApprovalsPatch: Bool
+    public let pendingApproval: PendingApproval?
+    public let pendingQuestion: PendingQuestion?
+    public let needsAuthoritativeResync: Bool
+    public let hasRoundPatch: Bool
     public let hasCollaborationPatch: Bool
     public let collaboration: SessionCollaborationState?
     public let hasPendingSwitchPatch: Bool
     public let pendingSwitch: QueuedHandoff?
+    public let hasGoalPatch: Bool
+    public let goal: GoalState?
+    public let hasFaultPatch: Bool
+    public let fault: SessionFault?
+    public let hasContextUsagePatch: Bool
+    public let contextUsage: SessionContextUsage?
 
     enum CodingKeys: String, CodingKey {
-        case workItemId, stageId, collaboration, pendingSwitch, patch
+        case revision, attempt, workItemId, stageId, state, canAccept, approvals, round, collaboration, pendingSwitch, goal, fault, contextUsage, patch
+    }
+
+    private struct PatchApprovalDTO: Decodable {
+        let id: String?
+        let tool: String?
+        let detail: String?
+        let summary: String?
+        let status: String?
+        let at: String?
+        let questions: [StructuredQuestionItem]?
+        let safetyHits: [SafetyRedlineHit]?
+
+        enum CodingKeys: String, CodingKey {
+            case id, requestId, tool, toolName, detail, command, summary, status, at, createdAt, questions, safetyHits
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let s = c.decodeFirst(String.self, forKeys: [.requestId, .id]) {
+                id = s
+            } else if let n = c.decodeFirst(Int.self, forKeys: [.requestId, .id]) {
+                id = String(n)
+            } else {
+                id = nil
+            }
+            tool = c.decodeFirst(String.self, forKeys: [.toolName, .tool])
+            detail = c.decodeFirst(String.self, forKeys: [.command, .detail])
+            summary = c.decodeFirst(String.self, forKeys: [.summary])
+            status = c.decodeFirst(String.self, forKeys: [.status])
+            at = c.decodeFirst(String.self, forKeys: [.at, .createdAt])
+            questions = try? c.decodeIfPresent([StructuredQuestionItem].self, forKey: .questions)
+            safetyHits = try? c.decodeIfPresent([SafetyRedlineHit].self, forKey: .safetyHits)
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -4519,8 +4940,94 @@ public struct SessionPatchEventPayload: Equatable, Sendable, Decodable {
         let nested = try? c.nestedContainer(keyedBy: CodingKeys.self, forKey: .patch)
         let source = nested ?? c
 
+        revision = c.decodeFirst(Int.self, forKeys: [.revision]) ?? source.decodeFirst(Int.self, forKeys: [.revision])
+        attempt = source.decodeFirst(Int.self, forKeys: [.attempt]) ?? c.decodeFirst(Int.self, forKeys: [.attempt])
         workItemId = c.decodeFirst(String.self, forKeys: [.workItemId]) ?? source.decodeFirst(String.self, forKeys: [.workItemId])
         stageId = c.decodeFirst(String.self, forKeys: [.stageId]) ?? source.decodeFirst(String.self, forKeys: [.stageId])
+
+        if let rawState = source.decodeFirst(String.self, forKeys: [.state]) ?? c.decodeFirst(String.self, forKeys: [.state]) {
+            status = SessionStatus.fromCoreState(rawState)
+        } else {
+            status = nil
+        }
+
+        if source.contains(.canAccept) {
+            hasCanAcceptPatch = true
+            canAccept = (try? source.decodeNil(forKey: .canAccept)) == true ? nil : (try? source.decodeIfPresent(Bool.self, forKey: .canAccept))
+        } else if c.contains(.canAccept) {
+            hasCanAcceptPatch = true
+            canAccept = (try? c.decodeNil(forKey: .canAccept)) == true ? nil : (try? c.decodeIfPresent(Bool.self, forKey: .canAccept))
+        } else {
+            hasCanAcceptPatch = false
+            canAccept = nil
+        }
+
+        hasRoundPatch = source.contains(.round) || c.contains(.round)
+
+        var decodeNeedsResync = false
+        if source.contains(.approvals) || c.contains(.approvals) {
+            let decodedApprovals: [PatchApprovalDTO]?
+            if source.contains(.approvals) {
+                decodedApprovals = (try? source.decodeNil(forKey: .approvals)) == true
+                    ? []
+                    : (try? source.decode([PatchApprovalDTO].self, forKey: .approvals))
+            } else {
+                decodedApprovals = (try? c.decodeNil(forKey: .approvals)) == true
+                    ? []
+                    : (try? c.decode([PatchApprovalDTO].self, forKey: .approvals))
+            }
+            if let rawApprovals = decodedApprovals {
+                let pending = rawApprovals.filter { ($0.status ?? "").lowercased() == "pending" }
+                let validPending = pending.filter { item in
+                    guard let rawId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                    return !rawId.isEmpty
+                }
+                if !pending.isEmpty && validPending.isEmpty {
+                    // Pending approval(s) present without a real server requestId:
+                    // NEVER fabricate a random UUID that would submit an invalid requestId; trigger authoritative resync.
+                    hasApprovalsPatch = true
+                    pendingApproval = nil
+                    pendingQuestion = nil
+                    decodeNeedsResync = true
+                } else {
+                    hasApprovalsPatch = true
+                    if let q = validPending.first(where: { !($0.questions?.isEmpty ?? true) }),
+                       let qId = q.id?.trimmingCharacters(in: .whitespacesAndNewlines), !qId.isEmpty {
+                        pendingQuestion = PendingQuestion(
+                            requestId: qId,
+                            title: q.summary ?? q.tool,
+                            questions: q.questions ?? [],
+                            createdAt: q.at
+                        )
+                        pendingApproval = nil
+                    } else if let a = validPending.first,
+                              let aId = a.id?.trimmingCharacters(in: .whitespacesAndNewlines), !aId.isEmpty {
+                        pendingApproval = PendingApproval(
+                            requestId: aId,
+                            toolName: a.tool ?? "Tool",
+                            command: a.detail,
+                            summary: a.summary,
+                            createdAt: a.at,
+                            safetyHits: a.safetyHits ?? []
+                        )
+                        pendingQuestion = nil
+                    } else {
+                        pendingApproval = nil
+                        pendingQuestion = nil
+                    }
+                }
+            } else {
+                // Malformed approvals payload must NOT silently wipe an active approval; trigger authoritative resync.
+                hasApprovalsPatch = false
+                pendingApproval = nil
+                pendingQuestion = nil
+                decodeNeedsResync = true
+            }
+        } else {
+            hasApprovalsPatch = false
+            pendingApproval = nil
+            pendingQuestion = nil
+        }
 
         if source.contains(.collaboration) {
             hasCollaborationPatch = true
@@ -4535,6 +5042,9 @@ public struct SessionPatchEventPayload: Equatable, Sendable, Decodable {
         } else {
             hasCollaborationPatch = false
             collaboration = nil
+        }
+        if collaboration?.hasUnidentifiedPendingItem == true {
+            decodeNeedsResync = true
         }
 
         if source.contains(.pendingSwitch) {
@@ -4551,6 +5061,70 @@ public struct SessionPatchEventPayload: Equatable, Sendable, Decodable {
             hasPendingSwitchPatch = false
             pendingSwitch = nil
         }
+
+        if source.contains(.goal) {
+            hasGoalPatch = true
+            goal = (try? source.decodeNil(forKey: .goal)) == true ? nil : (try? source.decodeIfPresent(GoalState.self, forKey: .goal))
+        } else if c.contains(.goal) {
+            hasGoalPatch = true
+            goal = (try? c.decodeNil(forKey: .goal)) == true ? nil : (try? c.decodeIfPresent(GoalState.self, forKey: .goal))
+        } else {
+            hasGoalPatch = false
+            goal = nil
+        }
+
+        if source.contains(.fault) {
+            hasFaultPatch = true
+            fault = (try? source.decodeNil(forKey: .fault)) == true ? nil : (try? source.decodeIfPresent(SessionFault.self, forKey: .fault))
+        } else if c.contains(.fault) {
+            hasFaultPatch = true
+            fault = (try? c.decodeNil(forKey: .fault)) == true ? nil : (try? c.decodeIfPresent(SessionFault.self, forKey: .fault))
+        } else {
+            hasFaultPatch = false
+            fault = nil
+        }
+
+        if source.contains(.contextUsage) {
+            hasContextUsagePatch = true
+            contextUsage = (try? source.decodeNil(forKey: .contextUsage)) == true
+                ? nil
+                : (try? source.decodeIfPresent(SessionContextUsage.self, forKey: .contextUsage))
+        } else if c.contains(.contextUsage) {
+            hasContextUsagePatch = true
+            contextUsage = (try? c.decodeNil(forKey: .contextUsage)) == true
+                ? nil
+                : (try? c.decodeIfPresent(SessionContextUsage.self, forKey: .contextUsage))
+        } else {
+            hasContextUsagePatch = false
+            contextUsage = nil
+        }
+
+        needsAuthoritativeResync = decodeNeedsResync
+    }
+}
+
+/// Lightweight routing hint extracted from global `/api/v1/events` SSE frames.
+public struct GlobalSSEEventHint: Equatable, Sendable {
+    public let eventType: String
+    public let workItemId: String?
+    public let stageId: String?
+
+    public static func parse(eventName: String, data: String) -> GlobalSSEEventHint {
+        guard let raw = data.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return GlobalSSEEventHint(eventType: eventName, workItemId: nil, stageId: nil)
+        }
+        let type = (obj["type"] as? String) ?? eventName
+        let payload = (obj["payload"] as? [String: Any]) ?? obj
+        let wiDict = payload["workItem"] as? [String: Any]
+        let stDict = (payload["stageTask"] as? [String: Any]) ?? (payload["stage"] as? [String: Any])
+        let workItemId = (payload["parentWorkItemId"] as? String)
+            ?? (wiDict?["parentWorkItemId"] as? String)
+            ?? (payload["workItemId"] as? String)
+            ?? (wiDict?["id"] as? String)
+            ?? (stDict?["workItemId"] as? String)
+        let stageId = (payload["stageId"] as? String) ?? (stDict?["id"] as? String)
+        return GlobalSSEEventHint(eventType: type, workItemId: workItemId, stageId: stageId)
     }
 }
 
@@ -5301,8 +5875,16 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
     /// Returns a copy with selectively patched fields.
     public func updating(
         projectName: String? = nil,
+        status: SessionStatus? = nil,
         collaborationPatch: (Bool, SessionCollaborationState?) = (false, nil),
         pendingSwitchPatch: (Bool, QueuedHandoff?) = (false, nil),
+        pendingApprovalPatch: (Bool, PendingApproval?) = (false, nil),
+        pendingQuestionPatch: (Bool, PendingQuestion?) = (false, nil),
+        goalPatch: (Bool, GoalState?) = (false, nil),
+        faultPatch: (Bool, SessionFault?) = (false, nil),
+        contextUsagePatch: (Bool, SessionContextUsage?) = (false, nil),
+        attempts: Int? = nil,
+        serverCanAcceptPatch: (Bool, Bool?) = (false, nil),
         turns: [SessionTurn]? = nil,
         hasMoreHistory: Bool? = nil
     ) -> CockpitSession {
@@ -5311,6 +5893,16 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             ? (collaborationPatch.1?.policy.enabled ?? false)
             : self.collaborationEnabled
         let nextHandoff = pendingSwitchPatch.0 ? pendingSwitchPatch.1 : self.queuedHandoff
+        let nextApproval = pendingApprovalPatch.0 ? pendingApprovalPatch.1 : self.pendingApproval
+        let nextQuestion = pendingQuestionPatch.0 ? pendingQuestionPatch.1 : self.pendingQuestion
+        let nextGoal = goalPatch.0 ? goalPatch.1 : self.goal
+        let nextFault = faultPatch.0 ? faultPatch.1 : self.fault
+        let nextContextUsage = contextUsagePatch.0 ? contextUsagePatch.1 : self.contextUsage
+        let nextServerCanAccept = serverCanAcceptPatch.0 ? serverCanAcceptPatch.1 : self.serverCanAccept
+        var resolvedStatus = status ?? self.status
+        if nextServerCanAccept == true && resolvedStatus == .idle {
+            resolvedStatus = .readyReview
+        }
         return CockpitSession(
             workItemId: workItemId,
             stageId: stageId,
@@ -5318,15 +5910,15 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             title: title,
             projectId: projectId,
             projectName: projectName ?? self.projectName,
-            status: status,
-            attempts: attempts,
+            status: resolvedStatus,
+            attempts: attempts ?? self.attempts,
             agentId: agentId,
             model: model,
             modelSource: modelSource,
             effort: effort,
             effortSupported: effortSupported,
             serviceTier: serviceTier,
-            contextUsage: contextUsage,
+            contextUsage: nextContextUsage,
             accountId: accountId,
             account: account,
             permissionMode: permissionMode,
@@ -5334,9 +5926,9 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             collaboration: nextCollaboration,
             collaborationEnabled: nextCollaborationEnabled,
             worktreeApplied: worktreeApplied,
-            pendingApproval: pendingApproval,
-            pendingQuestion: pendingQuestion,
-            goal: goal,
+            pendingApproval: nextApproval,
+            pendingQuestion: nextQuestion,
+            goal: nextGoal,
             queuedHandoff: nextHandoff,
             nativeAgents: nativeAgents,
             diffSummary: diffSummary,
@@ -5344,9 +5936,71 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             hasMoreHistory: hasMoreHistory ?? self.hasMoreHistory,
             updatedAt: updatedAt,
             isArchivedExplicit: isArchivedExplicit,
-            serverCanAccept: serverCanAccept,
+            serverCanAccept: nextServerCanAccept,
             isHibernated: isHibernated,
-            fault: fault
+            fault: nextFault
+        )
+    }
+
+    /// Strips any scoped main approval, structured question, child approval, or delegation start approval
+    /// whose composite key is currently active in `ApprovalResolutionGuard`.
+    /// Prevents stale in-flight snapshots or single-session responses from resurrecting already-decided cards
+    /// without colliding across sessions or swallowing subsequent tool approvals.
+    public func applyingApprovalTombstones(_ keys: Set<ApprovalTombstoneKey>) -> CockpitSession {
+        let scopedKeys = keys.filter { $0.workItemId == workItemId }
+        guard !scopedKeys.isEmpty else { return self }
+
+        let clearedMainApproval: Bool
+        if let approval = pendingApproval {
+            clearedMainApproval = scopedKeys.contains { key in
+                guard case .toolApproval(_, let keyStageId, let keyAttempt, let keyRequestId) = key else {
+                    return false
+                }
+                guard keyStageId == stageId, keyRequestId == approval.requestId else { return false }
+                if let keyAttempt, keyAttempt != attempts { return false }
+                return true
+            }
+        } else {
+            clearedMainApproval = false
+        }
+
+        let clearedMainQuestion: Bool
+        if let question = pendingQuestion {
+            clearedMainQuestion = scopedKeys.contains { key in
+                guard case .question(_, let keyStageId, let keyAttempt, let keyRequestId) = key else {
+                    return false
+                }
+                guard keyStageId == stageId, keyRequestId == question.requestId else { return false }
+                if let keyAttempt, keyAttempt != attempts { return false }
+                return true
+            }
+        } else {
+            clearedMainQuestion = false
+        }
+
+        let nextCollab = collaboration?.applyingApprovalTombstones(scopedKeys)
+        let collabChanged = nextCollab != collaboration
+        guard clearedMainApproval || clearedMainQuestion || collabChanged else {
+            return self
+        }
+
+        let remainingMainApproval = clearedMainApproval ? nil : pendingApproval
+        let remainingMainQuestion = clearedMainQuestion ? nil : pendingQuestion
+        let remainingChildApprovals = nextCollab?.pendingApprovals ?? []
+        let nextStatus: SessionStatus
+        if status == .waitingApproval && remainingMainApproval == nil && remainingChildApprovals.isEmpty {
+            nextStatus = .running
+        } else if status == .waitingQuestion && remainingMainQuestion == nil && remainingChildApprovals.isEmpty {
+            nextStatus = .running
+        } else {
+            nextStatus = status
+        }
+
+        return updating(
+            status: nextStatus,
+            collaborationPatch: collabChanged ? (true, nextCollab) : (false, nil),
+            pendingApprovalPatch: clearedMainApproval ? (true, nil) : (false, nil),
+            pendingQuestionPatch: clearedMainQuestion ? (true, nil) : (false, nil)
         )
     }
 
@@ -5533,7 +6187,7 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             if let s = c.decodeFirst(String.self, forKeys: [.requestId, .id]) {
                 id = s
-            } else if let n = c.decodeFirst(Int.self, forKeys: [.id]) {
+            } else if let n = c.decodeFirst(Int.self, forKeys: [.requestId, .id]) {
                 id = String(n)
             } else {
                 id = nil
@@ -5717,19 +6371,26 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             collaborationEnabled = se?.collaboration?.policy.enabled ?? se?.collaborationEnabled ?? false
             worktreeApplied = se?.worktreeApplied ?? false
 
-            // Engine-agnostic structured question routing: strictly based on `!(questions?.isEmpty ?? true)`.
-            let pendingApprovals = (se?.approvals ?? []).filter { ($0.status ?? "").lowercased() == "pending" }
-            if let q = pendingApprovals.first(where: { !($0.questions?.isEmpty ?? true) }) {
+            // Engine-agnostic structured question routing: strictly based on `!(questions?.isEmpty ?? true)`
+            // AND strictly requiring a real non-empty server `id` (never fabricate a random UUID that can be submitted).
+            let pendingApprovals = (se?.approvals ?? []).filter { item in
+                guard (item.status ?? "").lowercased() == "pending" else { return false }
+                guard let rawId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                return !rawId.isEmpty
+            }
+            if let q = pendingApprovals.first(where: { !($0.questions?.isEmpty ?? true) }),
+               let qId = q.id?.trimmingCharacters(in: .whitespacesAndNewlines), !qId.isEmpty {
                 pendingQuestion = PendingQuestion(
-                    requestId: q.id ?? UUID().uuidString,
+                    requestId: qId,
                     title: q.summary ?? q.tool,
                     questions: q.questions ?? [],
                     createdAt: q.at
                 )
                 pendingApproval = nil
-            } else if let a = pendingApprovals.first {
+            } else if let a = pendingApprovals.first,
+                      let aId = a.id?.trimmingCharacters(in: .whitespacesAndNewlines), !aId.isEmpty {
                 pendingApproval = PendingApproval(
-                    requestId: a.id ?? UUID().uuidString,
+                    requestId: aId,
                     toolName: a.tool ?? "Tool",
                     command: a.detail,
                     summary: a.summary,
@@ -5863,25 +6524,40 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
     public let agents: [AgentDescriptor]
     public let engines: [CockpitEngineStatus]
     public let sessions: [CockpitSession]
+    public let latestEventSeq: Int?
 
     public init(
         projects: [ProjectSummary] = [],
         agents: [AgentDescriptor] = [],
         engines: [CockpitEngineStatus] = [],
-        sessions: [CockpitSession] = []
+        sessions: [CockpitSession] = [],
+        latestEventSeq: Int? = nil
     ) {
         self.projects = projects
         self.agents = agents
         self.engines = engines
         self.sessions = sessions
+        self.latestEventSeq = latestEventSeq
+    }
+
+    /// Returns a copy with updated `sessions` while preserving all snapshot metadata (including `latestEventSeq`).
+    public func replacingSessions(_ sessions: [CockpitSession]) -> CockpitSnapshot {
+        CockpitSnapshot(
+            projects: projects,
+            agents: agents,
+            engines: engines,
+            sessions: sessions,
+            latestEventSeq: latestEventSeq
+        )
     }
 
     enum CodingKeys: String, CodingKey {
-        case projects, agents, engines, sessions, items, workItems
+        case projects, agents, engines, sessions, items, workItems, latestEventSeq
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        latestEventSeq = try? c.decodeIfPresent(Int.self, forKey: .latestEventSeq)
         let decodedProjects = c.decodeFirst([ProjectSummary].self, forKeys: [.projects]) ?? []
         projects = decodedProjects
 
@@ -5932,6 +6608,7 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
             try c.encode(engines, forKey: .engines)
         }
         try c.encode(sessions, forKey: .sessions)
+        try c.encodeIfPresent(latestEventSeq, forKey: .latestEventSeq)
     }
 }
 

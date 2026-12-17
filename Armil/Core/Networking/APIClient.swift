@@ -313,9 +313,7 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
             timeoutOverride: 12
         )
         let latencyMs = max(1, Int(Date().timeIntervalSince(start) * 1000.0))
-        guard response.protocolVersion >= 1 else {
-            throw ArmilAPIError.unsupportedProtocolVersion(response.protocolVersion)
-        }
+        try HealthValidationPolicy.validate(response)
         return HealthCheckResult(response: response, latencyMs: latencyMs)
     }
 
@@ -355,6 +353,7 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
             endpoint: endpoint,
             path: "/api/v1/cockpit",
             queryItems: [
+                URLQueryItem(name: "view", value: "mobile"),
                 URLQueryItem(name: "history", value: "summary"),
                 URLQueryItem(name: "limit", value: String(limit)),
             ],
@@ -444,6 +443,10 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         try await request(
             endpoint: endpoint,
             path: "/api/v1/cockpit/sessions/\(encodePathSegment(workItemId))",
+            queryItems: [
+                URLQueryItem(name: "history", value: "summary"),
+                URLQueryItem(name: "limit", value: "10"),
+            ],
             method: "GET",
             token: token
         )

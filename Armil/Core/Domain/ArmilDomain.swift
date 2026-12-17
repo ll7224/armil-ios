@@ -19,6 +19,59 @@ public enum ColdLaunchOutcome: Equatable, Sendable {
     )
 }
 
+/// Unified health gate enforced across SWR startup, cold-launch handshake, SSE revalidation, and pairing.
+public enum HealthValidationPolicy {
+    public static func validate(_ response: HealthResponse) throws {
+        guard response.protocolVersion >= 1 else {
+            throw ArmilAPIError.unsupportedProtocolVersion(response.protocolVersion)
+        }
+        guard response.ok else {
+            throw ArmilAPIError.serviceUnavailable(
+                message: "Mac Core reported unhealthy health status (ok=false).",
+                code: "CORE_UNHEALTHY"
+            )
+        }
+    }
+}
+
+/// Manages per-execution pagination state for Live Chat so temporary session disappearance
+/// (`attempt 1 -> session transiently missing -> attempt 2`) can NEVER re-attach stale turns.
+public struct LiveChatPaginationState: Equatable, Sendable {
+    public var executionKey: String = ""
+    public var extraEarlierTurns: [SessionTurn] = []
+    public var hasMoreEarlierOverride: Bool? = nil
+    public var visibleTurnLimit: Int = 8
+
+    public init() {}
+
+    /// Reconciles execution identity (`"\(stageId):\(attempts)"`).
+    /// Keeps `executionKey` intact across transient disappearance (`""`), and clears pagination state
+    /// whenever a non-empty new key differs from the previously recorded `executionKey`.
+    public mutating func reconcile(executionKey newKey: String) {
+        guard !newKey.isEmpty else { return }
+        if !executionKey.isEmpty && executionKey != newKey {
+            extraEarlierTurns = []
+            hasMoreEarlierOverride = nil
+            visibleTurnLimit = 8
+        }
+        executionKey = newKey
+    }
+
+    public func mergedTurns(for session: CockpitSession) -> [SessionTurn] {
+        let currentKey = "\(session.stageId):\(session.attempts)"
+        var byRound: [Int: SessionTurn] = [:]
+        if executionKey.isEmpty || executionKey == currentKey {
+            for turn in extraEarlierTurns {
+                byRound[turn.round] = turn
+            }
+        }
+        for turn in session.turns {
+            byRound[turn.round] = turn
+        }
+        return byRound.values.sorted(by: { $0.round < $1.round })
+    }
+}
+
 public struct ColdLaunchHandshakeMachine: Sendable {
     private let api: ArmilAPIClientProtocol
     private let keychain: KeychainStoreProtocol
@@ -28,12 +81,16 @@ public struct ColdLaunchHandshakeMachine: Sendable {
         self.keychain = keychain
     }
 
-    /// Executes the two-step cold launch handshake (`docs/SPEC.md` M-IOS-01):
-    /// 1. `GET /api/v1/health` -> verifies reachability, TLS latency, and `protocolVersion >= 1`.
-    /// 2. `GET /api/v1/auth/whoami` + `GET /api/v1/cockpit?history=summary&limit=10` -> verifies Keychain token
-    ///    and preloads Focus Stack count.
+    /// Executes the cold launch handshake concurrently (`health` + `whoami` + `cockpit?limit=1` in 1 parallel RTT
+    /// instead of 3 sequential round-trips).
     /// On `401` (`DEVICE_TOKEN_REVOKED` or invalid token), immediately wipes Keychain and returns `.revoked`.
-    public func run(cachedSnapshot: CockpitSnapshot? = nil) async -> ColdLaunchOutcome {
+    /// Runs the cold-launch probe sequence.
+    /// Pass `persistKeychainChanges: false` when driven by `AppState` so Keychain writes/clears
+    /// execute ONLY AFTER `AppState` validates `authGeneration == startAuthGen`.
+    public func run(
+        cachedSnapshot: CockpitSnapshot? = nil,
+        persistKeychainChanges: Bool = true
+    ) async -> ColdLaunchOutcome {
         guard let credentials = try? keychain.loadCredentials() else {
             return .unpaired
         }
@@ -42,109 +99,274 @@ public struct ColdLaunchHandshakeMachine: Sendable {
         do {
             endpoint = try EndpointValidator.validate(credentials.endpointOrigin)
         } catch {
-            try? keychain.clearCredentials()
+            if persistKeychainChanges {
+                try? keychain.clearCredentials()
+            }
             return .unpaired
         }
 
-        // Step 1: Health check (unauthenticated)
-        let health: HealthCheckResult
-        do {
-            health = try await api.checkHealth(endpoint: endpoint)
-        } catch let error as ArmilAPIError {
-            return .offline(
-                credentials: credentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
-        } catch {
-            return .offline(
-                credentials: credentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
+        // Fire all 3 probes concurrently and consume completions in arrival order so fast 401 revocation
+        // or fast /health failures terminate immediately without waiting for a slow /cockpit timeout.
+        enum ProbeOutcome: Sendable {
+            case health(Result<HealthCheckResult, Error>)
+            case whoAmI(Result<WhoAmIResponse, Error>)
+            case cockpit(Result<CockpitSnapshot, Error>)
         }
 
-        // Step 2: Verify authentication (`GET /api/v1/auth/whoami`, tiny ~200B probe)
-        let whoAmI: WhoAmIResponse
-        do {
-            whoAmI = try await api.whoAmI(endpoint: endpoint, token: credentials.token)
-        } catch let error as ArmilAPIError {
-            if error.isRevokedOrUnauthorized {
-                try? keychain.clearCredentials()
-                return .revoked(message: error.localizedDescription)
+        enum GroupDecision: Sendable {
+            case revoked(String)
+            case offline(String)
+            case completed(HealthCheckResult, WhoAmIResponse, Result<CockpitSnapshot, Error>)
+        }
+
+        let decision = await withTaskGroup(of: ProbeOutcome.self, returning: GroupDecision.self) { group in
+            group.addTask {
+                do { return .health(.success(try await api.checkHealth(endpoint: endpoint))) }
+                catch { return .health(.failure(error)) }
             }
-            return .offline(
-                credentials: credentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
-        } catch {
-            return .offline(
-                credentials: credentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
-        }
-
-        // Refresh stored hostName once authentication is confirmed
-        let updatedCredentials = StoredCredentials(
-            endpointOrigin: credentials.endpointOrigin,
-            token: credentials.token,
-            deviceId: whoAmI.deviceId,
-            deviceName: whoAmI.deviceName,
-            hostName: whoAmI.hostName
-        )
-        if updatedCredentials != credentials {
-            try? keychain.saveCredentials(updatedCredentials)
-        }
-
-        // Step 3: Lightweight cockpit preload (`limit=1` cuts startup payload ~50% over cellular DERP).
-        // If `/health` + `/whoami` already proved Mac is online and auth is valid, gracefully fall back
-        // to `cachedSnapshot` on a transient snapshot timeout so the user enters Cockpit immediately
-        // while SSE & background resync catch up.
-        do {
-            let snapshot = try await api.fetchCockpit(endpoint: endpoint, token: credentials.token, limit: 1)
-            return .authenticated(
-                credentials: updatedCredentials,
-                whoAmI: whoAmI,
-                snapshot: snapshot,
-                latencyMs: health.latencyMs,
-                healthCapabilities: health.response.capabilities
-            )
-        } catch let error as ArmilAPIError {
-            if error.isRevokedOrUnauthorized {
-                try? keychain.clearCredentials()
-                return .revoked(message: error.localizedDescription)
+            group.addTask {
+                do { return .whoAmI(.success(try await api.whoAmI(endpoint: endpoint, token: credentials.token))) }
+                catch { return .whoAmI(.failure(error)) }
             }
-            if let cachedSnapshot {
+            group.addTask {
+                do { return .cockpit(.success(try await api.fetchCockpit(endpoint: endpoint, token: credentials.token, limit: 1))) }
+                catch { return .cockpit(.failure(error)) }
+            }
+
+            var healthRes: Result<HealthCheckResult, Error>?
+            var whoAmIRes: Result<WhoAmIResponse, Error>?
+            var cockpitRes: Result<CockpitSnapshot, Error>?
+
+            while let outcome = await group.next() {
+                switch outcome {
+                case .health(let res):
+                    switch res {
+                    case .success(let health):
+                        do {
+                            try HealthValidationPolicy.validate(health.response)
+                            healthRes = .success(health)
+                        } catch {
+                            healthRes = .failure(error)
+                            group.cancelAll()
+                            return .offline(error.localizedDescription)
+                        }
+                    case .failure(let error):
+                        healthRes = res
+                        group.cancelAll()
+                        return .offline(error.localizedDescription)
+                    }
+                case .whoAmI(let res):
+                    whoAmIRes = res
+                    if case .failure(let error) = res {
+                        group.cancelAll()
+                        if let apiErr = error as? ArmilAPIError, apiErr.isRevokedOrUnauthorized {
+                            return .revoked(apiErr.localizedDescription)
+                        }
+                        return .offline(error.localizedDescription)
+                    }
+                case .cockpit(let res):
+                    cockpitRes = res
+                    if case .failure(let error) = res,
+                       let apiErr = error as? ArmilAPIError,
+                       apiErr.isRevokedOrUnauthorized {
+                        group.cancelAll()
+                        return .revoked(apiErr.localizedDescription)
+                    }
+                }
+            }
+
+            guard case .success(let health) = healthRes else {
+                let reason = healthRes?.failureError?.localizedDescription ?? "Health probe cancelled"
+                return .offline(reason)
+            }
+            guard case .success(let identity) = whoAmIRes else {
+                let reason = whoAmIRes?.failureError?.localizedDescription ?? "Identity probe cancelled"
+                return .offline(reason)
+            }
+            return .completed(health, identity, cockpitRes ?? .failure(CancellationError()))
+        }
+
+        switch decision {
+        case .revoked(let message):
+            if persistKeychainChanges {
+                try? keychain.clearCredentials()
+            }
+            return .revoked(message: message)
+        case .offline(let reason):
+            return .offline(
+                credentials: credentials,
+                reason: reason,
+                cachedSnapshot: cachedSnapshot
+            )
+        case .completed(let health, let whoAmI, let cockpitRes):
+            // Refresh stored hostName once authentication is confirmed
+            let updatedCredentials = StoredCredentials(
+                endpointOrigin: credentials.endpointOrigin,
+                token: credentials.token,
+                deviceId: whoAmI.deviceId,
+                deviceName: whoAmI.deviceName,
+                hostName: whoAmI.hostName
+            )
+            if persistKeychainChanges && updatedCredentials != credentials {
+                try? keychain.saveCredentials(updatedCredentials)
+            }
+
+            switch cockpitRes {
+            case .success(let snapshot):
                 return .authenticated(
                     credentials: updatedCredentials,
                     whoAmI: whoAmI,
-                    snapshot: cachedSnapshot,
+                    snapshot: snapshot,
                     latencyMs: health.latencyMs,
                     healthCapabilities: health.response.capabilities
                 )
-            }
-            return .offline(
-                credentials: updatedCredentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
-        } catch {
-            if let cachedSnapshot {
-                return .authenticated(
+            case .failure(let error):
+                if let cachedSnapshot {
+                    return .authenticated(
+                        credentials: updatedCredentials,
+                        whoAmI: whoAmI,
+                        snapshot: cachedSnapshot,
+                        latencyMs: health.latencyMs,
+                        healthCapabilities: health.response.capabilities
+                    )
+                }
+                return .offline(
                     credentials: updatedCredentials,
-                    whoAmI: whoAmI,
-                    snapshot: cachedSnapshot,
-                    latencyMs: health.latencyMs,
-                    healthCapabilities: health.response.capabilities
+                    reason: error.localizedDescription,
+                    cachedSnapshot: cachedSnapshot
                 )
             }
-            return .offline(
-                credentials: updatedCredentials,
-                reason: error.localizedDescription,
-                cachedSnapshot: cachedSnapshot
-            )
+        }
+    }
+}
+
+private extension Result {
+    var failureError: Failure? {
+        if case .failure(let error) = self { return error }
+        return nil
+    }
+}
+
+// MARK: - Scoped Approval Resolution Tombstone & Global SSE Event Filter
+
+/// Scoped composite identity for a locally decided approval/question/start-approval.
+/// Prevents cross-session numeric ID collisions (e.g. `"1"`, `"2"`) and prevents V3 `delegationStart`
+/// tombstones from swallowing subsequent tool approvals emitted by the same delegation.
+public enum ApprovalTombstoneKey: Hashable, Sendable {
+    case toolApproval(workItemId: String, stageId: String, attempt: Int?, requestId: String)
+    case question(workItemId: String, stageId: String, attempt: Int?, requestId: String)
+    case childApproval(workItemId: String, childStageId: String, attempt: Int?, approvalId: String)
+    case delegationStart(workItemId: String, delegationId: String, revision: Int?, runNo: Int?, attemptNo: Int?)
+
+    public var workItemId: String {
+        switch self {
+        case .toolApproval(let wi, _, _, _),
+             .question(let wi, _, _, _),
+             .childApproval(let wi, _, _, _),
+             .delegationStart(let wi, _, _, _, _):
+            return wi
+        }
+    }
+}
+
+/// Prevents stale in-flight `/cockpit` or `/sessions/:id` responses from resurrecting
+/// tool/delegation approvals or structured questions that the user has already decided locally.
+/// In-flight decisions never expire via TTL; TTL begins ONLY once server confirmation completes.
+public struct ApprovalResolutionGuard: Sendable {
+    private enum EntryState: Sendable {
+        case inFlight
+        case confirmed(at: Date)
+    }
+
+    private var entries: [ApprovalTombstoneKey: EntryState] = [:]
+    public let ttlSeconds: TimeInterval
+
+    public init(ttlSeconds: TimeInterval = 30.0) {
+        self.ttlSeconds = ttlSeconds
+    }
+
+    /// Marks an approval decision as actively in-flight (never expires by TTL until confirmed or cancelled).
+    public mutating func beginResolution(_ key: ApprovalTombstoneKey) {
+        entries[key] = .inFlight
+    }
+
+    /// Marks an approval decision as confirmed by Mac Core and starts the post-confirmation TTL window.
+    public mutating func confirmResolution(_ key: ApprovalTombstoneKey, now: Date = Date()) {
+        pruneExpired(now: now)
+        entries[key] = .confirmed(at: now)
+    }
+
+    /// Removes a tombstone (used on deterministic rejection or rollback).
+    public mutating func cancelResolution(_ key: ApprovalTombstoneKey) {
+        entries.removeValue(forKey: key)
+    }
+
+    public mutating func clearAll() {
+        entries.removeAll()
+    }
+
+    public mutating func activeKeys(for workItemId: String, now: Date = Date()) -> Set<ApprovalTombstoneKey> {
+        pruneExpired(now: now)
+        return Set(entries.keys.filter { $0.workItemId == workItemId })
+    }
+
+    public mutating func sanitizing(_ session: CockpitSession, now: Date = Date()) -> CockpitSession {
+        let keys = activeKeys(for: session.workItemId, now: now)
+        guard !keys.isEmpty else { return session }
+        return session.applyingApprovalTombstones(keys)
+    }
+
+    private mutating func pruneExpired(now: Date) {
+        entries = entries.filter { _, state in
+            switch state {
+            case .inFlight:
+                return true
+            case .confirmed(let confirmedAt):
+                return now.timeIntervalSince(confirmedAt) < ttlSeconds
+            }
+        }
+    }
+
+    /// Returns `true` when Mac Core rejects a duplicate approval with HTTP 409 because the request
+    /// was already allowed, denied, cancelled, or no longer pending (e.g. response dropped after Core committed).
+    public static func isAlreadyResolvedConflict(_ error: ArmilAPIError) -> Bool {
+        guard case .conflict(let message, _) = error else { return false }
+        let lower = message.lowercased()
+        let markers = [
+            "已经允许",
+            "已经拒绝",
+            "已经作废",
+            "没有这个审批请求",
+            "already allowed",
+            "already denied",
+            "already approved",
+            "already resolved",
+            "already cancelled",
+            "not pending",
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
+}
+
+public enum GlobalSSEAction: Equatable, Sendable {
+    case ignore
+    case immediateFullResync
+    case resyncCockpit(hintWorkItemId: String?)
+}
+
+public enum GlobalSSEEventPolicy {
+    /// Classifies global `/api/v1/events` messages so background engine/account scans and redundant audit
+    /// events never trigger expensive full cockpit refreshes on cellular links.
+    public static func classify(event: SSEEvent) -> GlobalSSEAction {
+        if event.event == "reset" {
+            return .immediateFullResync
+        }
+        let hint = GlobalSSEEventHint.parse(eventName: event.event, data: event.data)
+        switch hint.eventType {
+        case "cockpit.accounts.updated", "cockpit.engines.updated", "intervention.recorded":
+            return .ignore
+        default:
+            return .resyncCockpit(hintWorkItemId: hint.workItemId)
         }
     }
 }
@@ -293,6 +515,7 @@ public enum CollaborationV3Attention: Equatable, Sendable {
 
 public enum FocusQueueCardKind: Equatable, Sendable {
     case approval(PendingApproval)
+    case syncingApproval
     case delegationApproval(DelegationPendingApproval)
     case delegationAttention(CollaborationV3Attention)
     case question(PendingQuestion)
@@ -354,19 +577,21 @@ public enum SessionPolicy {
             return .approval(approval)
         }
         if let childApproval = session.collaboration?.pendingApprovals.first {
+            if childApproval.isStartApproval && (childApproval.delegationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                return .syncingApproval
+            }
             return .delegationApproval(childApproval)
-        }
-        if session.status == .waitingApproval {
-            return .approval(
-                PendingApproval(
-                    requestId: session.stageId,
-                    toolName: "Permission Approval",
-                    summary: session.latestAssistantPreview
-                )
-            )
         }
         if let collabAttention = CollaborationV3Policy.primaryAttention(for: session) {
             return .delegationAttention(collabAttention)
+        }
+        if session.collaboration?.hasUnidentifiedPendingItem == true {
+            return .syncingApproval
+        }
+        if session.status == .waitingApproval {
+            // Never fabricate a submittable approval using `stageId` as `requestId`;
+            // render a non-actionable syncing card and fetch the authoritative session detail.
+            return .syncingApproval
         }
         if let question = session.pendingQuestion {
             return .question(question)
@@ -382,7 +607,7 @@ public enum SessionPolicy {
 
     public static func filterKind(for session: CockpitSession) -> QueueFilterKind? {
         switch focusCardKind(for: session) {
-        case .approval, .delegationApproval, .delegationAttention: return .approval
+        case .approval, .syncingApproval, .delegationApproval, .delegationAttention: return .approval
         case .question, .waitingReply: return .question
         case .review: return .review
         case nil: return nil
@@ -404,7 +629,7 @@ public enum SessionPolicy {
 
     private static func priority(for session: CockpitSession) -> Int {
         switch focusCardKind(for: session) {
-        case .approval, .delegationApproval: return 0
+        case .approval, .syncingApproval, .delegationApproval: return 0
         case .delegationAttention(let attention):
             switch attention {
             case .delegationStart, .heldTask, .stopUnconfirmed, .loopDetected, .readonlyBreach:
@@ -434,6 +659,9 @@ public enum SessionPolicy {
         }
         if !(session.collaboration?.pendingApprovals.isEmpty ?? true) {
             return .blocked(reason: armilText("请先处理协作子任务的待审批操作后再验收。", "Resolve pending child delegation approvals before accepting."))
+        }
+        if session.collaboration?.hasUnidentifiedPendingItem == true {
+            return .blocked(reason: armilText("协作审批信息同步中，请等待同步完成后再验收。", "Collaboration approval details are still syncing — wait before accepting."))
         }
         if let attention = CollaborationV3Policy.acceptBlockingAttention(for: session) {
             return .blocked(reason: attention.headline())
@@ -1365,6 +1593,9 @@ public enum SigningExpiryPolicy {
 
 public final class SnapshotCacheStore: @unchecked Sendable {
     private let fileURL: URL
+    private let ioQueue = DispatchQueue(label: "dev.armil.snapshot-cache", qos: .utility)
+    private let stateLock = NSLock()
+    private var clearGeneration: UInt64 = 0
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
@@ -1377,19 +1608,31 @@ public final class SnapshotCacheStore: @unchecked Sendable {
     }
 
     public func load() -> CockpitSnapshot? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(CockpitSnapshot.self, from: data)
+        ioQueue.sync {
+            guard let data = try? Data(contentsOf: fileURL) else { return nil }
+            return try? JSONDecoder().decode(CockpitSnapshot.self, from: data)
+        }
     }
 
     public func save(_ snapshot: CockpitSnapshot) {
         let targetURL = self.fileURL
-        DispatchQueue.global(qos: .utility).async {
+        let gen = stateLock.withLock { clearGeneration }
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let stillValid = self.stateLock.withLock { self.clearGeneration == gen }
+            guard stillValid else { return }
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            let stillValidBeforeWrite = self.stateLock.withLock { self.clearGeneration == gen }
+            guard stillValidBeforeWrite else { return }
             try? data.write(to: targetURL, options: [.atomic])
         }
     }
 
     public func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+        stateLock.withLock { clearGeneration &+= 1 }
+        let targetURL = self.fileURL
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
     }
 }

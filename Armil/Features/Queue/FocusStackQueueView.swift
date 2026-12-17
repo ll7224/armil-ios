@@ -362,6 +362,11 @@ public struct FocusStackQueueView: View {
                                         .strokeBorder(ArmilColors.border, lineWidth: 1)
                                 )
                         }
+                    case .syncingApproval:
+                        Text(appState.t("正在同步审批详情…", "Syncing approval details…"))
+                            .font(ArmilTypography.body)
+                            .foregroundStyle(ArmilColors.textSecondary)
+                            .lineLimit(1)
                     case .delegationApproval(let childApproval):
                         let detail = childApproval.command ?? childApproval.summary ?? childApproval.delegationTitle ?? childApproval.toolName
                         Text(detail)
@@ -437,6 +442,22 @@ public struct FocusStackQueueView: View {
                                 RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
                                     .strokeBorder(ArmilColors.stop, lineWidth: 1)
                             )
+                    }
+                    .buttonStyle(.plain)
+
+                case .syncingApproval:
+                    Text(appState.t("正在同步审批详情…", "Syncing approval details…"))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        Task { _ = await appState.refreshSingleSession(workItemId: session.workItemId, silent: false, forceFresh: true) }
+                    } label: {
+                        Text(appState.t("刷新详情", "Refresh"))
+                            .font(ArmilTypography.bodyMedium)
+                            .foregroundStyle(ArmilColors.accent)
+                            .frame(minHeight: 34)
                     }
                     .buttonStyle(.plain)
 
@@ -543,6 +564,8 @@ public struct FocusStackQueueView: View {
         switch kind {
         case .approval:
             ArmilTag(appState.t("待审批", "Approval"), tone: .stop)
+        case .syncingApproval:
+            ArmilTag(appState.t("同步中", "Syncing"), tone: .neutral)
         case .delegationApproval(let childApproval):
             ArmilTag(
                 childApproval.isStartApproval
@@ -822,6 +845,80 @@ public struct FocusStackQueueView: View {
                     appState.openChat(workItemId: session.workItemId)
                 }
             )
+        case .syncingApproval:
+            VStack(alignment: .leading, spacing: ArmilSpacing.md) {
+                HStack(spacing: ArmilSpacing.xs) {
+                    ArmilTag(appState.t("审批同步中", "Syncing Approval"), tone: .neutral)
+                    ArmilTag(session.callsign, tone: .neutral)
+                    Spacer()
+                }
+                Text(session.title)
+                    .font(ArmilTypography.title)
+                    .foregroundStyle(ArmilColors.textPrimary)
+                    .lineLimit(2)
+                HStack(spacing: ArmilSpacing.xs) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(appState.t("正在从 Mac Core 获取完整审批请求，请稍候…", "Fetching pending approval details from Mac Core…"))
+                        .font(ArmilTypography.body)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+                .padding(ArmilSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .fill(ArmilColors.canvas)
+                )
+                Spacer(minLength: 0)
+                HStack(spacing: ArmilSpacing.xs) {
+                    Button {
+                        Task { _ = await appState.refreshSingleSession(workItemId: session.workItemId, silent: false, forceFresh: true) }
+                    } label: {
+                        Text(appState.t("刷新详情", "Refresh"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.canvas)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        appState.openChat(workItemId: session.workItemId)
+                    } label: {
+                        Text(appState.t("进入对话", "Open Chat"))
+                            .font(ArmilTypography.bodyLgMedium)
+                            .foregroundStyle(ArmilColors.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(ArmilSpacing.md)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .fill(ArmilColors.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+            )
+            .task(id: session.workItemId) {
+                _ = await appState.refreshSingleSession(workItemId: session.workItemId, silent: true, forceFresh: true)
+            }
         case .delegationApproval(let childApproval):
             if let childQuestion = childApproval.asPendingQuestion {
                 QuestionCard(
