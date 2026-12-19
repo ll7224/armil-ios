@@ -29,7 +29,11 @@ public struct FocusStackQueueView: View {
                     topBar
 
                     let queue = appState.actionableQueue
-                    if queue.isEmpty {
+                    if let mismatch = appState.activeHostIdentityMismatch {
+                        hostIdentityMismatchRecoveryView(mismatch)
+                    } else if let revokedMessage = appState.activeHostRevokedMessage {
+                        localRevokedRecoveryView(message: revokedMessage)
+                    } else if queue.isEmpty {
                         emptyQueueView
                     } else if appState.queueDisplayMode == .focus {
                         focusModeContent(queue: queue)
@@ -40,7 +44,7 @@ public struct FocusStackQueueView: View {
             }
             .navigationDestination(item: $state.selectedChatWorkItemId) { workItemId in
                 LiveChatView(workItemId: workItemId)
-                    .id(workItemId)
+                    .id("\(appState.hostSwitchGeneration)-\(workItemId)")
                     .environment(appState)
             }
             .navigationDestination(item: $state.selectedDiffWorkItemId) { workItemId in
@@ -57,6 +61,22 @@ public struct FocusStackQueueView: View {
             }
             .sheet(isPresented: $state.showHostStatusSheet) {
                 HostStatusView()
+                    .environment(appState)
+            }
+            .sheet(isPresented: $state.showHostSwitcherSheet) {
+                HostSwitcherSheet()
+                    .environment(appState)
+            }
+            .sheet(isPresented: $state.showAddHostQRScanner) {
+                QRScannerView(rePairTargetHost: appState.rePairTargetHost)
+                    .environment(appState)
+            }
+            .sheet(isPresented: $state.showAddHostManualPair) {
+                ManualPairView(rePairTargetHost: appState.rePairTargetHost, isModalSheet: true)
+                    .environment(appState)
+            }
+            .sheet(item: $state.pendingPairingConflict) { conflict in
+                PairingConflictSheet(conflict: conflict)
                     .environment(appState)
             }
             .sheet(item: $inspectedDelegation) { target in
@@ -769,26 +789,57 @@ public struct FocusStackQueueView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("项目与会话")
 
-            KeystoneMarkView(level: .level2, size: 24)
+            // Host Switcher Capsule (monochrome Keystone mark + host name + subtle chevron, `MH-IOS-02`)
+            Button {
+                ArmilHaptics.selection()
+                appState.showHostSwitcherSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    KeystoneMarkView(level: .level2, size: 18)
 
-            Text(appState.t("待办", "Queue"))
-                .font(ArmilTypography.title)
-                .foregroundStyle(ArmilColors.textPrimary)
+                    Text(appState.activeHostDisplayName)
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-            if !appState.actionableQueue.isEmpty {
-                Text("\(appState.actionableQueue.count)")
-                    .font(ArmilTypography.code)
-                    .monospacedDigit()
-                    .foregroundStyle(ArmilColors.accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
-                            .fill(ArmilColors.accentSoft)
-                    )
+                    if !appState.actionableQueue.isEmpty && appState.activeHostRevokedMessage == nil {
+                        Text("\(appState.actionableQueue.count)")
+                            .font(ArmilTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(ArmilColors.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(ArmilColors.accentSoft)
+                            )
+                    }
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .fill(ArmilColors.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                        .strokeBorder(
+                            appState.activeHostRevokedMessage != nil ? ArmilColors.stop : ArmilColors.border,
+                            lineWidth: 1
+                        )
+                )
+                .frame(minHeight: ArmilSpacing.minTouchTarget)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(appState.t("切换已绑定 Mac", "Switch bound Mac"))
 
-            Spacer()
+            Spacer(minLength: 4)
 
             // Focus / Expanded Queue Mode Switcher Pill
             HStack(spacing: 2) {
@@ -820,8 +871,8 @@ public struct FocusStackQueueView: View {
                     .frame(minWidth: 40, minHeight: ArmilSpacing.minTouchTarget)
             }
             .buttonStyle(.plain)
-            .disabled(appState.isMutatingDisabled)
-            .opacity(appState.isMutatingDisabled ? 0.45 : 1.0)
+            .disabled(appState.isMutatingDisabled || appState.activeHostRevokedMessage != nil)
+            .opacity((appState.isMutatingDisabled || appState.activeHostRevokedMessage != nil) ? 0.45 : 1.0)
             .accessibilityLabel("New Task")
 
             Button {
@@ -829,7 +880,7 @@ public struct FocusStackQueueView: View {
             } label: {
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(appState.isOffline ? ArmilColors.stop : ArmilColors.accent)
+                        .fill((appState.isOffline || appState.activeHostRevokedMessage != nil) ? ArmilColors.stop : ArmilColors.accent)
                         .frame(width: 8, height: 8)
                     Reicon("desktopcomputer", color: ArmilColors.textPrimary)
                 }
@@ -840,6 +891,187 @@ public struct FocusStackQueueView: View {
         }
         .padding(.horizontal, ArmilSpacing.sm)
         .padding(.vertical, ArmilSpacing.xs)
+    }
+
+    private func localRevokedRecoveryView(message: String) -> some View {
+        VStack(spacing: ArmilSpacing.md) {
+            Spacer()
+
+            VStack(spacing: ArmilSpacing.sm) {
+                ArmilTag(appState.t("当前主机授权已失效", "Host Authorization Revoked"), tone: .stop)
+
+                Text(appState.activeHostDisplayName)
+                    .font(ArmilTypography.title)
+                    .foregroundStyle(ArmilColors.textPrimary)
+
+                if let endpoint = appState.activeHost?.compactEndpointDisplay {
+                    Text(endpoint)
+                        .font(ArmilTypography.code)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Text(message)
+                    .font(ArmilTypography.body)
+                    .foregroundStyle(ArmilColors.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(ArmilSpacing.md)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .fill(ArmilColors.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+            )
+
+            VStack(spacing: ArmilSpacing.xs) {
+                Button {
+                    appState.rePairTargetHost = appState.activeHost
+                    appState.showAddHostQRScanner = true
+                } label: {
+                    HStack(spacing: ArmilSpacing.xs) {
+                        Reicon("qrcode.viewfinder", color: ArmilColors.onAccent)
+                        Text(appState.t("重新扫码配对", "Re-pair via QR Code"))
+                            .font(ArmilTypography.bodyLgMedium)
+                    }
+                    .foregroundStyle(ArmilColors.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                            .fill(ArmilColors.accent)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    appState.rePairTargetHost = appState.activeHost
+                    appState.showAddHostManualPair = true
+                } label: {
+                    Text(appState.t("手动输入配对码", "Enter Pairing Code Manually"))
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: ArmilSpacing.minTouchTarget)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .strokeBorder(ArmilColors.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                if appState.savedHosts.count > 1 {
+                    Button {
+                        appState.showHostSwitcherSheet = true
+                    } label: {
+                        Text(appState.t("切换至其他已绑定 Mac", "Switch to Another Bound Mac"))
+                            .font(ArmilTypography.bodyMedium)
+                            .foregroundStyle(ArmilColors.accent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accentSoft)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let activeId = appState.activeHost?.id {
+                    Button {
+                        Task { _ = await appState.unbindHost(id: activeId, forceLocalOnFailure: true) }
+                    } label: {
+                        Text(appState.t("移除此主机", "Remove This Host"))
+                            .font(ArmilTypography.bodyMedium)
+                            .foregroundStyle(ArmilColors.stop)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, ArmilSpacing.lg)
+        .padding(.bottom, ArmilSpacing.bottomSafeClearance)
+    }
+
+    private func hostIdentityMismatchRecoveryView(_ mismatch: HostIdentityMismatchState) -> some View {
+        VStack(spacing: ArmilSpacing.md) {
+            Spacer()
+
+            VStack(spacing: ArmilSpacing.sm) {
+                ArmilTag(appState.t("主机身份不匹配", "Host Identity Mismatch"), tone: .stop)
+
+                Text(mismatch.host.displayName)
+                    .font(ArmilTypography.title)
+                    .foregroundStyle(ArmilColors.textPrimary)
+
+                Text(appState.t(
+                    "地址 \(mismatch.host.compactEndpointDisplay) 返回了不同的主机标识，已拒绝沿用旧缓存以防串台。请确认是否重置缓存并连接新主机。",
+                    "\(mismatch.host.compactEndpointDisplay) returned a different host identity. Cached data was withheld to prevent cross-host mixing."
+                ))
+                .font(ArmilTypography.body)
+                .foregroundStyle(ArmilColors.textSecondary)
+                .multilineTextAlignment(.center)
+            }
+            .padding(ArmilSpacing.md)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .fill(ArmilColors.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.lg, style: .continuous)
+                    .strokeBorder(ArmilColors.stop, lineWidth: 1)
+            )
+
+            VStack(spacing: ArmilSpacing.xs) {
+                Button {
+                    Task { await appState.confirmReplaceMismatchedActiveHost() }
+                } label: {
+                    Text(appState.t("清空旧缓存并确认连接", "Clear Old Cache & Confirm"))
+                        .font(ArmilTypography.bodyLgMedium)
+                        .foregroundStyle(ArmilColors.onStop)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                .fill(ArmilColors.stop)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                if appState.savedHosts.count > 1 {
+                    Button {
+                        appState.showHostSwitcherSheet = true
+                    } label: {
+                        Text(appState.t("切换至其他已绑定 Mac", "Switch to Another Bound Mac"))
+                            .font(ArmilTypography.bodyMedium)
+                            .foregroundStyle(ArmilColors.accent)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.accentSoft)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, ArmilSpacing.lg)
+        .padding(.bottom, ArmilSpacing.bottomSafeClearance)
     }
 
     private func modeToggleButton(mode: QueueDisplayMode, icon: String, accessibilityLabel: String) -> some View {
@@ -1171,6 +1403,43 @@ public struct SessionsDrawerView: View {
                 ArmilColors.canvas.ignoresSafeArea()
 
                 VStack(spacing: 0) {
+                    // Host Switcher Capsule inside Sessions list (`MH-IOS-02`)
+                    HStack {
+                        Button {
+                            ArmilHaptics.selection()
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                appState.showHostSwitcherSheet = true
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                KeystoneMarkView(level: .level2, size: 16)
+                                Text(appState.activeHostDisplayName)
+                                    .font(ArmilTypography.bodyMedium)
+                                    .foregroundStyle(ArmilColors.textPrimary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                    .fill(ArmilColors.surface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                    .padding(.horizontal, ArmilSpacing.md)
+                    .padding(.top, ArmilSpacing.xs)
+                    .padding(.bottom, ArmilSpacing.xs)
+
                     // Search Bar (title, callsign, project, model, agent)
                     HStack(spacing: ArmilSpacing.xs) {
                         Reicon("magnifyingglass", color: ArmilColors.textSecondary)

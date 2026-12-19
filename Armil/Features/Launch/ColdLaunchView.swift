@@ -20,6 +20,8 @@ public struct ColdLaunchView: View {
     public init() {}
 
     public var body: some View {
+        @Bindable var state = appState
+
         ZStack {
             ArmilColors.canvas
                 .ignoresSafeArea()
@@ -35,6 +37,22 @@ public struct ColdLaunchView: View {
                     .padding(.horizontal, ArmilSpacing.lg)
                     .padding(.bottom, ArmilSpacing.bottomSafeClearance)
             }
+        }
+        .sheet(isPresented: $state.showHostSwitcherSheet) {
+            HostSwitcherSheet()
+                .environment(appState)
+        }
+        .sheet(isPresented: $state.showAddHostQRScanner) {
+            QRScannerView(rePairTargetHost: appState.rePairTargetHost)
+                .environment(appState)
+        }
+        .sheet(isPresented: $state.showAddHostManualPair) {
+            ManualPairView(rePairTargetHost: appState.rePairTargetHost, isModalSheet: true)
+                .environment(appState)
+        }
+        .sheet(item: $state.pendingPairingConflict) { conflict in
+            PairingConflictSheet(conflict: conflict)
+                .environment(appState)
         }
         .onAppear {
             if reduceMotion {
@@ -215,9 +233,15 @@ public struct ColdLaunchView: View {
                     .disabled(appState.isRunningDiagnostics)
 
                     Button {
-                        appState.handleRevocation(message: "")
+                        if !appState.savedHosts.isEmpty {
+                            appState.showHostSwitcherSheet = true
+                        } else {
+                            appState.showAddHostQRScanner = true
+                        }
                     } label: {
-                        Text(appState.t("配对其他主机", "Pair Different Host"))
+                        Text(appState.savedHosts.count > 1
+                             ? appState.t("切换其他 Mac", "Switch Mac")
+                             : appState.t("绑定其他主机", "Add Another Host"))
                             .font(ArmilTypography.bodyMedium)
                             .foregroundStyle(ArmilColors.textSecondary)
                             .frame(minHeight: ArmilSpacing.minTouchTarget)

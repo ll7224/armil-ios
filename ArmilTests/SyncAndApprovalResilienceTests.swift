@@ -1037,11 +1037,11 @@ final class SyncAndApprovalResilienceTests: XCTestCase {
         XCTAssertNil(try keychain.loadCredentials(), "P0-01: Keychain MUST stay wiped after 401 revocation")
         XCTAssertNil(state.credentials)
         XCTAssertTrue(state.snapshot.sessions.isEmpty, "P0-01: In-memory snapshot must be wiped on revocation")
-        if case .pairing = state.rootRoute {
-            // Expected
-        } else {
-            XCTFail("Expected .pairing after 401 revocation, got \(state.rootRoute)")
-        }
+        // MH-IOS-03: revoking a bound host marks it `.revoked` and shows local recovery view inside `.cockpit`
+        // (only removing the last host returns to `.pairing`).
+        XCTAssertEqual(state.activeHost?.status, .revoked)
+        XCTAssertNotNil(state.activeHostRevokedMessage)
+        XCTAssertEqual(state.rootRoute, .cockpit)
     }
 
     @MainActor
@@ -1237,12 +1237,9 @@ final class SyncAndApprovalResilienceTests: XCTestCase {
         await createTask.value
 
         XCTAssertTrue(state.snapshot.sessions.isEmpty, "P0-01: Late V2 start approval or createWorkItem must NEVER re-insert sessions after revocation")
-        XCTAssertNil(snapCache.load(), "P0-01: Disk snapshot cache must stay cleared after late responses")
-        if case .pairing = state.rootRoute {
-            // Expected
-        } else {
-            XCTFail("Expected .pairing route to remain active")
-        }
+        XCTAssertNil(snapCache.load(hostKey: state.activeHostBucketKey), "P0-01: Disk snapshot cache must stay cleared after late responses")
+        XCTAssertEqual(state.activeHost?.status, .revoked)
+        XCTAssertNotNil(state.activeHostRevokedMessage)
     }
 
     @MainActor
@@ -2032,14 +2029,15 @@ final class SyncAndApprovalResilienceTests: XCTestCase {
         state.rootRoute = .cockpit
 
         let chatViewGen = state.sessionAuthGeneration
+        let hostBucketKey = state.activeHostBucketKey
         state.saveDraft("Secret unsent prompt", for: "wi-draft", authGen: chatViewGen)
-        XCTAssertEqual(draftStore.draft(for: "wi-draft"), "Secret unsent prompt")
+        XCTAssertEqual(draftStore.draft(for: "wi-draft", hostKey: hostBucketKey), "Secret unsent prompt")
 
         // 401 revocation wipes drafts & transitions to pairing; old LiveChatView.onDisappear fires saveDraft with captured authGen
         state.handleRevocation(message: "Revoked")
         state.saveDraft("Secret unsent prompt", for: "wi-draft", authGen: chatViewGen)
 
-        XCTAssertEqual(draftStore.draft(for: "wi-draft"), "", "P0-01: Old LiveChatView onDisappear must NEVER write draft back after revocation")
+        XCTAssertEqual(draftStore.draft(for: "wi-draft", hostKey: hostBucketKey), "", "P0-01: Old LiveChatView onDisappear must NEVER write draft back after revocation")
         XCTAssertTrue(state.draftWorkItemIds.isEmpty)
     }
 

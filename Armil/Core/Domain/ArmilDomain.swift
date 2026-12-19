@@ -9,7 +9,8 @@ public enum ColdLaunchOutcome: Equatable, Sendable {
         whoAmI: WhoAmIResponse,
         snapshot: CockpitSnapshot,
         latencyMs: Int,
-        healthCapabilities: HealthCapabilities? = nil
+        healthCapabilities: HealthCapabilities? = nil,
+        healthHostId: String? = nil
     )
     case revoked(message: String)
     case offline(
@@ -30,6 +31,53 @@ public enum HealthValidationPolicy {
                 message: "Mac Core reported unhealthy health status (ok=false).",
                 code: "CORE_UNHEALTHY"
             )
+        }
+    }
+}
+
+/// Pure, testable formatter for pairing errors including `409 PAIRING_SCOPE_MISMATCH`.
+public enum PairingErrorFormatter {
+    public static func format(
+        _ error: ArmilAPIError,
+        endpoint: String? = nil,
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> String {
+        switch error {
+        case .invalidEndpoint(let validationError):
+            return validationError.localizedDescription
+        case .serviceUnavailable(let message, _):
+            return language.t("主机返回 503 服务不可用：\(message)", "Host returned 503 Service Unavailable: \(message)")
+        case .networkUnavailable(let detail):
+            let trimmedEndpoint = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let validated = try? EndpointValidator.validateStoredEndpoint(trimmedEndpoint), validated.isLoopback {
+                #if !targetEnvironment(simulator) && os(iOS)
+                return language.t(
+                    "真机无法连接本机回环地址（\(validated.origin)），请填写 Mac 的 Tailscale HTTPS 域名（https://<mac>.ts.net）。",
+                    "Cannot connect to loopback address (\(validated.origin)) from a physical iPhone. Use your Mac's Tailscale HTTPS origin (https://<mac>.ts.net)."
+                )
+                #endif
+            }
+            if !trimmedEndpoint.isEmpty {
+                return language.t("连接 \(trimmedEndpoint) 网络异常：\(detail)", "Network error reaching \(trimmedEndpoint): \(detail)")
+            }
+            return language.t("网络异常：\(detail)", "Network error: \(detail)")
+        case .conflict(_, let code):
+            if code == "PAIRING_SCOPE_MISMATCH" {
+                return language.t(
+                    "该配对码仅限远端 Mac 桌面端使用，请在目标 Mac 切换至“手机伴侣”重新生成二维码",
+                    "This pairing code is for remote Mac desktop only. Switch to \"Mobile Companion\" on the target Mac and generate a new QR code."
+                )
+            }
+            if code == "PAIRING_CODE_EXPIRED" || code == "PAIRING_CODE_USED" {
+                return language.t("配对码已过期或已使用（409），请在 Mac 端重新生成。", "Pairing code expired or already used (409). Generate a new code on your Mac.")
+            }
+            return language.t("配对码已过期或已使用（409）。", "Pairing code expired or already used (409).")
+        case .unauthorized, .deviceTokenRevoked:
+            return language.t("配对码无效（401），请核对 Mac 端显示的配对码。", "Invalid pairing code (401). Double-check the code shown on your Mac.")
+        case .rateLimited:
+            return language.t("配对尝试过于频繁（429），请稍后再试。", "Too many pairing attempts (429). Wait a moment before trying again.")
+        default:
+            return error.localizedDescription
         }
     }
 }
@@ -89,18 +137,19 @@ public struct ColdLaunchHandshakeMachine: Sendable {
     /// execute ONLY AFTER `AppState` validates `authGeneration == startAuthGen`.
     public func run(
         cachedSnapshot: CockpitSnapshot? = nil,
-        persistKeychainChanges: Bool = true
+        persistKeychainChanges: Bool = true,
+        keychainAccount: String = KeychainStore.legacyPrimaryAccount
     ) async -> ColdLaunchOutcome {
-        guard let credentials = try? keychain.loadCredentials() else {
+        guard let credentials = try? keychain.loadCredentials(account: keychainAccount) else {
             return .unpaired
         }
 
         let endpoint: ValidatedEndpoint
         do {
-            endpoint = try EndpointValidator.validate(credentials.endpointOrigin)
+            endpoint = try EndpointValidator.validateStoredEndpoint(credentials.endpointOrigin)
         } catch {
             if persistKeychainChanges {
-                try? keychain.clearCredentials()
+                try? keychain.clearCredentials(account: keychainAccount)
             }
             return .unpaired
         }
@@ -159,7 +208,7 @@ public struct ColdLaunchHandshakeMachine: Sendable {
                     whoAmIRes = res
                     if case .failure(let error) = res {
                         group.cancelAll()
-                        if let apiErr = error as? ArmilAPIError, apiErr.isRevokedOrUnauthorized {
+                        if let apiErr = error as? ArmilAPIError, apiErr.isConfirmedTokenInvalidation {
                             return .revoked(apiErr.localizedDescription)
                         }
                         return .offline(error.localizedDescription)
@@ -168,7 +217,7 @@ public struct ColdLaunchHandshakeMachine: Sendable {
                     cockpitRes = res
                     if case .failure(let error) = res,
                        let apiErr = error as? ArmilAPIError,
-                       apiErr.isRevokedOrUnauthorized {
+                       apiErr.isConfirmedTokenInvalidation {
                         group.cancelAll()
                         return .revoked(apiErr.localizedDescription)
                     }
@@ -189,7 +238,7 @@ public struct ColdLaunchHandshakeMachine: Sendable {
         switch decision {
         case .revoked(let message):
             if persistKeychainChanges {
-                try? keychain.clearCredentials()
+                try? keychain.clearCredentials(account: keychainAccount)
             }
             return .revoked(message: message)
         case .offline(let reason):
@@ -208,7 +257,7 @@ public struct ColdLaunchHandshakeMachine: Sendable {
                 hostName: whoAmI.hostName
             )
             if persistKeychainChanges && updatedCredentials != credentials {
-                try? keychain.saveCredentials(updatedCredentials)
+                try? keychain.saveCredentials(updatedCredentials, account: keychainAccount)
             }
 
             switch cockpitRes {
@@ -218,7 +267,8 @@ public struct ColdLaunchHandshakeMachine: Sendable {
                     whoAmI: whoAmI,
                     snapshot: snapshot,
                     latencyMs: health.latencyMs,
-                    healthCapabilities: health.response.capabilities
+                    healthCapabilities: health.response.capabilities,
+                    healthHostId: health.response.hostId
                 )
             case .failure(let error):
                 if let cachedSnapshot {
@@ -227,7 +277,8 @@ public struct ColdLaunchHandshakeMachine: Sendable {
                         whoAmI: whoAmI,
                         snapshot: cachedSnapshot,
                         latencyMs: health.latencyMs,
-                        healthCapabilities: health.response.capabilities
+                        healthCapabilities: health.response.capabilities,
+                        healthHostId: health.response.hostId
                     )
                 }
                 return .offline(
@@ -361,9 +412,14 @@ public enum GlobalSSEEventPolicy {
         if event.event == "reset" {
             return .immediateFullResync
         }
+        // `event: sync` only advances that host's Last-Event-ID watermark (handled in SSEClient)
+        // and MUST NOT trigger snapshot refetch or error reconnect.
+        if event.event == "sync" {
+            return .ignore
+        }
         let hint = GlobalSSEEventHint.parse(eventName: event.event, data: event.data)
         switch hint.eventType {
-        case "cockpit.accounts.updated", "cockpit.engines.updated", "intervention.recorded":
+        case "sync", "cockpit.accounts.updated", "cockpit.engines.updated", "intervention.recorded":
             return .ignore
         default:
             return .resyncCockpit(hintWorkItemId: hint.workItemId)
@@ -1132,19 +1188,108 @@ public enum DeepLinkEventKind: String, Equatable, Sendable {
 public struct ArmilDeepLink: Equatable, Sendable {
     public let workItemId: String
     public let event: DeepLinkEventKind
+    /// Optional Core `hostId` (`host_<base64url>`) from `?host=<hostId>` (`MH-IOS-04`).
+    public let hostId: String?
+    /// `true` for host-only deep links (`armil://host?host=<hostId>`, e.g. test push notifications).
+    public let isHostOnly: Bool
+    /// `true` whenever a `host=` query parameter was explicitly present in the URL (even if blank),
+    /// preventing malformed `?host=` links from silently falling back to the active host.
+    public let hasExplicitHostParam: Bool
 
-    public init(workItemId: String, event: DeepLinkEventKind) {
+    public init(
+        workItemId: String,
+        event: DeepLinkEventKind,
+        hostId: String? = nil,
+        isHostOnly: Bool = false,
+        hasExplicitHostParam: Bool? = nil
+    ) {
         self.workItemId = workItemId
         self.event = event
+        let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hostId = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
+        self.isHostOnly = isHostOnly
+        self.hasExplicitHostParam = hasExplicitHostParam ?? (self.hostId != nil)
+    }
+
+    public static func host(hostId: String) -> ArmilDeepLink {
+        ArmilDeepLink(workItemId: "", event: .unknown, hostId: hostId, isHostOnly: true, hasExplicitHostParam: true)
     }
 
     public var prefersQueueLanding: Bool {
+        guard !isHostOnly else { return false }
         switch event {
         case .approval, .question, .review, .delegationApproval, .delegationStart, .delegationAttention, .delegationTakeover:
             return true
         case .interrupted, .goalAttention, .unknown:
             return false
         }
+    }
+}
+
+public enum DeepLinkHostResolution: Equatable, Sendable {
+    case useActiveHost(ArmilDeepLink)
+    case switchToHost(SavedHost, ArmilDeepLink)
+    case targetHostRevoked(SavedHost, ArmilDeepLink)
+    case unknownHost(coreHostId: String)
+}
+
+public enum DeepLinkHostResolutionPolicy {
+    /// Resolves which `SavedHost` a parsed `ArmilDeepLink` targets (`MH-IOS-04`):
+    /// - Missing `host` param (legacy Core push) -> `.useActiveHost`
+    /// - Explicit `host` param that is empty/invalid or not found in `savedHosts` -> `.unknownHost` (NEVER silently opens current host!)
+    /// - Explicit `host` param matches a non-active host -> `.switchToHost`
+    /// - Explicit `host` param matches a `.revoked` active host -> `.targetHostRevoked`
+    public static func resolve(
+        link: ArmilDeepLink,
+        savedHosts: [SavedHost],
+        activeHostId: UUID?
+    ) -> DeepLinkHostResolution {
+        if link.hasExplicitHostParam {
+            guard let targetCoreHostId = link.hostId, !targetCoreHostId.isEmpty else {
+                return .unknownHost(coreHostId: "")
+            }
+            return resolveExplicitHostId(targetCoreHostId, link: link, savedHosts: savedHosts, activeHostId: activeHostId)
+        }
+
+        guard let targetCoreHostId = link.hostId, !targetCoreHostId.isEmpty else {
+            return .useActiveHost(link)
+        }
+        return resolveExplicitHostId(targetCoreHostId, link: link, savedHosts: savedHosts, activeHostId: activeHostId)
+    }
+
+    private static func resolveExplicitHostId(
+        _ targetCoreHostId: String,
+        link: ArmilDeepLink,
+        savedHosts: [SavedHost],
+        activeHostId: UUID?
+    ) -> DeepLinkHostResolution {
+        // Prefer active host if it matches `hostId`, else most recently connected active host, else first match.
+        let matched: SavedHost? = {
+            if let activeId = activeHostId,
+               let active = savedHosts.first(where: { $0.id == activeId && $0.hostId == targetCoreHostId }) {
+                return active
+            }
+            let candidates = savedHosts.filter { $0.hostId == targetCoreHostId }
+            if let activeCandidate = candidates
+                .filter({ $0.status == .active })
+                .sorted(by: { ($0.lastConnectedAt ?? .distantPast) > ($1.lastConnectedAt ?? .distantPast) })
+                .first {
+                return activeCandidate
+            }
+            return candidates.first
+        }()
+
+        guard let matched else {
+            return .unknownHost(coreHostId: targetCoreHostId)
+        }
+
+        if matched.id != activeHostId {
+            return .switchToHost(matched, link)
+        }
+        if matched.status == .revoked {
+            return .targetHostRevoked(matched, link)
+        }
+        return .useActiveHost(link)
     }
 }
 
@@ -1967,6 +2112,552 @@ public enum ChatInlineActionItem: Equatable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Composer Single-Slot Collaboration Attention & Dismiss Policy
+
+public enum CollaborationStatusBannerKind: String, Equatable, Sendable {
+    case stopUnconfirmed = "stop_unconfirmed"
+    case consecutiveFailures = "consecutive_failures"
+    case rateLimited = "rate_limited"
+    case limitReached = "limit_reached"
+    case loopDetected = "loop_detected"
+    case autoResumePaused = "auto_resume_paused"
+}
+
+public enum CollaborationBannerActionKind: Equatable, Sendable {
+    case inspectDelegation(delegationId: String?)
+    case retryStop(delegationId: String?)
+    case dismiss(kind: CollaborationDismissKind, delegationIds: [String], resumeParent: Bool)
+    case extendLimit
+    case releaseLoopBreaker
+    case resumeAutoFlow
+}
+
+public struct CollaborationBannerAction: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: CollaborationBannerActionKind
+
+    public init(id: String, title: String, kind: CollaborationBannerActionKind) {
+        self.id = id
+        self.title = title
+        self.kind = kind
+    }
+}
+
+public struct CollaborationStatusBannerModel: Equatable, Sendable {
+    public let kind: CollaborationStatusBannerKind
+    public let iconName: String
+    public let summary: String
+    public let quotaText: String?
+    public let actions: [CollaborationBannerAction]
+    public let canCollapseLocally: Bool
+    public let usesSoftAlertBorder: Bool
+    public let targetDelegationIds: [String]
+    public let fingerprint: String
+
+    public init(
+        kind: CollaborationStatusBannerKind,
+        iconName: String,
+        summary: String,
+        quotaText: String?,
+        actions: [CollaborationBannerAction],
+        canCollapseLocally: Bool,
+        usesSoftAlertBorder: Bool,
+        targetDelegationIds: [String],
+        fingerprint: String
+    ) {
+        self.kind = kind
+        self.iconName = iconName
+        self.summary = summary
+        self.quotaText = quotaText
+        self.actions = actions
+        self.canCollapseLocally = canCollapseLocally
+        self.usesSoftAlertBorder = usesSoftAlertBorder
+        self.targetDelegationIds = targetDelegationIds
+        self.fingerprint = fingerprint
+    }
+}
+
+public struct CollaborationDeliveryGapBannerModel: Equatable, Sendable {
+    public let summary: String
+    public let unwaivedFailedDelegationIds: [String]
+    public let dismissKind: CollaborationDismissKind
+    public let fingerprint: String
+
+    public init(
+        summary: String,
+        unwaivedFailedDelegationIds: [String],
+        dismissKind: CollaborationDismissKind,
+        fingerprint: String
+    ) {
+        self.summary = summary
+        self.unwaivedFailedDelegationIds = unwaivedFailedDelegationIds
+        self.dismissKind = dismissKind
+        self.fingerprint = fingerprint
+    }
+}
+
+/// Strictly mutually-exclusive single slot above the chat composer (`P0 > P1 > P2`).
+/// Guarantees zero double-stacking and true zero height (`.none`) once dismissed or collapsed.
+public enum ComposerAttentionSlot: Equatable, Sendable {
+    case none
+    /// P0: Bubbling approval / question / safety breach cards (never auto-collapsed with `×`).
+    case p0Actions([ChatInlineActionItem])
+    /// P0: `stop_unconfirmed` safety redline bar (never collapsible with `×`, never calls `/dismiss`).
+    case p0StopUnconfirmed(CollaborationStatusBannerModel)
+    /// P1: Quiet neutral abnormal-termination or paused collaboration bar (`×` collapsible without falling back to P2).
+    case p1Notice(CollaborationStatusBannerModel)
+    /// P2: Ultra-light single-line static delivery gap strip (ONLY when no P0/P1 AND main session is idle).
+    case p2DeliveryGap(CollaborationDeliveryGapBannerModel)
+}
+
+public enum ComposerCollaborationSlotPolicy {
+    /// Resolves the single mutually-exclusive slot to render above the chat composer.
+    ///
+    /// Priority invariants:
+    /// - P0: Main/child approvals, questions, `readonlyBreach`, uncovered `delegationStart`, standalone `heldTask`, and `stop_unconfirmed`.
+    /// - P1: `consecutive_failures` / `rate_limited` / `limit_reached` / `loop_detected` / `autoResumePaused` (only when `blockedReason == nil`).
+    ///   - Whenever P1 is active, P2 `deliveryGap` is NEVER stacked or revealed as a fallback even if P1 is collapsed via `×`.
+    /// - P2: Static `deliveryGap` ONLY when no P0/P1 exists AND `session.status != .running`.
+    public static func resolve(
+        session: CockpitSession,
+        dismissedFingerprints: Set<String> = [],
+        language: ArmilLanguage = ArmilLanguageStore.current
+    ) -> ComposerAttentionSlot {
+        let collab = session.collaboration
+        let normalizedBlocked = collab?.blockedReason?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let hasKnownP1BlockedReason: Bool = {
+            switch normalizedBlocked {
+            case "consecutive_failures", "rate_limited", "limit_reached", "loop_detected":
+                return true
+            default:
+                return false
+            }
+        }()
+
+        // 1. P0: Bubbling approvals, questions, readonly breach, uncovered start approval, standalone hold
+        var p0Items: [ChatInlineActionItem] = []
+        if let mainApproval = session.pendingApproval {
+            p0Items.append(.mainApproval(mainApproval))
+        }
+        let childApprovals = collab?.pendingApprovals ?? []
+        var coveredStartDelegationIds: Set<String> = []
+        for child in childApprovals {
+            if child.isStartApproval, let delId = child.delegationId {
+                coveredStartDelegationIds.insert(delId)
+            }
+            if let q = child.asPendingQuestion {
+                p0Items.append(.childQuestion(child, q))
+            } else {
+                p0Items.append(.childApproval(child))
+            }
+        }
+        if let attention = CollaborationV3Policy.primaryAttention(for: session) {
+            switch attention {
+            case .delegationStart(let id, _, _):
+                if !coveredStartDelegationIds.contains(id) {
+                    p0Items.append(.v3Attention(attention))
+                }
+            case .readonlyBreach:
+                p0Items.append(.v3Attention(attention))
+            case .heldTask:
+                // Only surface as a P0 held card when Core has NOT classified it under a P1 blocked reason
+                // (e.g. v3 quota hold is now unified under `blockedReason == "rate_limited"`).
+                if !hasKnownP1BlockedReason && normalizedBlocked != "stop_unconfirmed" {
+                    p0Items.append(.v3Attention(attention))
+                }
+            case .stopUnconfirmed, .loopDetected, .userTakeover, .blocked:
+                break
+            }
+        }
+        if let question = session.pendingQuestion {
+            p0Items.append(.mainQuestion(question))
+        }
+        if !p0Items.isEmpty {
+            return .p0Actions(p0Items)
+        }
+
+        // Accepted sessions render a read-only receipt bar; do not show mutable collaboration banners above it.
+        guard session.status != .accepted, let collab else {
+            return .none
+        }
+
+        let quotaText = collab.quotaPair.map { "\($0.used)/\($0.limit)" }
+        let delegationsById = Dictionary(collab.delegations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+
+        // 2. P0 Safety Redline: `stop_unconfirmed` (NO `×` collapse, NO `/dismiss` call)
+        let stopUnconfirmedIds = collab.effectiveBlockedDelegationIds(for: "stop_unconfirmed")
+        if normalizedBlocked == "stop_unconfirmed" || !stopUnconfirmedIds.isEmpty {
+            let targetId = stopUnconfirmedIds.first
+            let summary = compactSummary(
+                detail: collab.blockedDetail,
+                fallback: language.t(
+                    "子任务停止尚未确认，请确认进程状态或重试停止",
+                    "Subtask stop unconfirmed; inspect or retry stop"
+                )
+            )
+            let banner = CollaborationStatusBannerModel(
+                kind: .stopUnconfirmed,
+                iconName: "exclamationmark.triangle",
+                summary: summary,
+                quotaText: quotaText,
+                actions: [
+                    CollaborationBannerAction(
+                        id: "inspect-stop-unconfirmed",
+                        title: language.t("查看子任务", "View Subtask"),
+                        kind: .inspectDelegation(delegationId: targetId)
+                    ),
+                    CollaborationBannerAction(
+                        id: "retry-stop",
+                        title: language.t("重试停止", "Retry Stop"),
+                        kind: .retryStop(delegationId: targetId)
+                    ),
+                ],
+                canCollapseLocally: false,
+                usesSoftAlertBorder: true,
+                targetDelegationIds: stopUnconfirmedIds,
+                fingerprint: buildTargetFingerprint(
+                    prefix: "stop_unconfirmed",
+                    collab: collab,
+                    targetIds: stopUnconfirmedIds,
+                    delegationsById: delegationsById
+                )
+            )
+            return .p0StopUnconfirmed(banner)
+        }
+
+        // 3. P1: Abnormal termination / paused dock bar (mutually exclusive with P2; collapsing via `×` NEVER falls back to P2)
+        if let p1Banner = buildP1Banner(
+            session: session,
+            collab: collab,
+            normalizedBlocked: normalizedBlocked,
+            quotaText: quotaText,
+            delegationsById: delegationsById,
+            language: language
+        ) {
+            if p1Banner.canCollapseLocally && dismissedFingerprints.contains(p1Banner.fingerprint) {
+                return .none
+            }
+            return .p1Notice(p1Banner)
+        }
+
+        // 4. P2: Static `deliveryGap` light bar — ONLY when no P0/P1 AND main session is idle (`status != .running`)
+        guard session.status != .running,
+              let trimmedGap = collab.deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedGap.isEmpty else {
+            return .none
+        }
+
+        let failedIds = collab.unwaivedFailedDelegationIds
+        let dismissKind: CollaborationDismissKind = {
+            let matched = failedIds.compactMap { delegationsById[$0] }
+            if matched.contains(where: { !($0.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }) {
+                return .heldTasks
+            }
+            if matched.contains(where: { $0.status.lowercased() == "rate_limited" || $0.faultKind == .quota || $0.task?.lastFault == .quota }) {
+                return .rateLimited
+            }
+            return .consecutiveFailures
+        }()
+        let failedSig = targetSignature(ids: failedIds, collab: collab, delegationsById: delegationsById)
+        let gapFingerprint = "delivery_gap|\(collab.activeChainId ?? "")|\(trimmedGap)|\(failedSig)"
+        if dismissedFingerprints.contains(gapFingerprint) {
+            return .none
+        }
+        return .p2DeliveryGap(
+            CollaborationDeliveryGapBannerModel(
+                summary: trimmedGap,
+                unwaivedFailedDelegationIds: failedIds,
+                dismissKind: dismissKind,
+                fingerprint: gapFingerprint
+            )
+        )
+    }
+
+    private static func buildP1Banner(
+        session: CockpitSession,
+        collab: SessionCollaborationState,
+        normalizedBlocked: String?,
+        quotaText: String?,
+        delegationsById: [String: CollaborationDelegation],
+        language: ArmilLanguage
+    ) -> CollaborationStatusBannerModel? {
+        switch normalizedBlocked {
+        case "consecutive_failures":
+            let targetIds = collab.effectiveBlockedDelegationIds(for: "consecutive_failures")
+            let summary = compactSummary(
+                detail: collab.blockedDetail,
+                fallback: language.t(
+                    "协作子任务连续失败，已暂停自动委派",
+                    "Subtasks failed repeatedly; auto-delegation paused"
+                )
+            )
+            let resumeParent = CollaborationDismissRequest.shouldResumeParent(
+                kind: .consecutiveFailures,
+                parentStatus: session.status
+            )
+            // Never show "交回主 Agent 继续" here even if `collab.paused == true` (`autoResumePaused == true`).
+            return CollaborationStatusBannerModel(
+                kind: .consecutiveFailures,
+                iconName: "person.2",
+                summary: summary,
+                quotaText: quotaText,
+                actions: [
+                    CollaborationBannerAction(
+                        id: "inspect-failures",
+                        title: language.t("查看 / 改派", "Inspect / Reassign"),
+                        kind: .inspectDelegation(delegationId: targetIds.first)
+                    ),
+                    CollaborationBannerAction(
+                        id: "dismiss-failures",
+                        title: language.t("放弃并继续", "Skip & Continue"),
+                        kind: .dismiss(
+                            kind: .consecutiveFailures,
+                            delegationIds: targetIds,
+                            resumeParent: resumeParent
+                        )
+                    ),
+                ],
+                canCollapseLocally: true,
+                usesSoftAlertBorder: false,
+                targetDelegationIds: targetIds,
+                fingerprint: buildTargetFingerprint(
+                    prefix: "consecutive_failures",
+                    collab: collab,
+                    targetIds: targetIds,
+                    delegationsById: delegationsById
+                )
+            )
+
+        case "rate_limited":
+            let targetIds = collab.effectiveBlockedDelegationIds(for: "rate_limited")
+            let summary = compactSummary(
+                detail: collab.blockedDetail,
+                fallback: language.t(
+                    "当前引擎额度不足，协作子任务已挂起",
+                    "Engine quota exhausted; subtask paused"
+                )
+            )
+            let resumeParent = CollaborationDismissRequest.shouldResumeParent(
+                kind: .rateLimited,
+                parentStatus: session.status
+            )
+            return CollaborationStatusBannerModel(
+                kind: .rateLimited,
+                iconName: "person.2",
+                summary: summary,
+                quotaText: quotaText,
+                actions: [
+                    CollaborationBannerAction(
+                        id: "reassign-rate-limited",
+                        title: language.t("改派其他引擎", "Reassign Engine"),
+                        kind: .inspectDelegation(delegationId: targetIds.first)
+                    ),
+                    CollaborationBannerAction(
+                        id: "dismiss-rate-limited",
+                        title: language.t("放弃并继续", "Skip & Continue"),
+                        kind: .dismiss(
+                            kind: .rateLimited,
+                            delegationIds: targetIds,
+                            resumeParent: resumeParent
+                        )
+                    ),
+                ],
+                canCollapseLocally: true,
+                usesSoftAlertBorder: false,
+                targetDelegationIds: targetIds,
+                fingerprint: buildTargetFingerprint(
+                    prefix: "rate_limited",
+                    collab: collab,
+                    targetIds: targetIds,
+                    delegationsById: delegationsById
+                )
+            )
+
+        case "limit_reached":
+            return buildLimitReachedBanner(
+                collab: collab,
+                quotaText: quotaText,
+                language: language
+            )
+
+        case "loop_detected":
+            let targetIds = collab.effectiveBlockedDelegationIds(for: "loop_detected")
+            let summary = compactSummary(
+                detail: collab.blockedDetail,
+                fallback: language.t(
+                    "检测到协作循环，已触发熔断暂停推进",
+                    "Collaboration loop detected; circuit breaker active"
+                )
+            )
+            return CollaborationStatusBannerModel(
+                kind: .loopDetected,
+                iconName: "arrow.triangle.2.circlepath",
+                summary: summary,
+                quotaText: quotaText,
+                actions: [
+                    CollaborationBannerAction(
+                        id: "release-loop",
+                        title: language.t("解除循环熔断", "Release Breaker"),
+                        kind: .releaseLoopBreaker
+                    ),
+                    CollaborationBannerAction(
+                        id: "dismiss-loop",
+                        title: language.t("停止复检", "Stop Review"),
+                        kind: .dismiss(
+                            kind: .loopDetected,
+                            delegationIds: targetIds,
+                            resumeParent: false
+                        )
+                    ),
+                ],
+                canCollapseLocally: true,
+                usesSoftAlertBorder: true,
+                targetDelegationIds: targetIds,
+                fingerprint: buildTargetFingerprint(
+                    prefix: "loop_detected",
+                    collab: collab,
+                    targetIds: targetIds,
+                    delegationsById: delegationsById
+                )
+            )
+
+        default:
+            break
+        }
+
+        // Legacy or inferred `limitReached` when `blockedReason` is absent
+        if normalizedBlocked == nil && collab.limitReached {
+            return buildLimitReachedBanner(
+                collab: collab,
+                quotaText: quotaText,
+                language: language
+            )
+        }
+
+        // `autoResumePaused` ONLY when `blockedReason == nil` (and not `limitReached`)
+        if normalizedBlocked == nil && collab.paused {
+            let hasActiveSubtasks = collab.delegations.contains(where: \.isActive)
+            let summary = hasActiveSubtasks
+                ? language.t("自动续跑已暂停，子任务仍在运行中", "Auto-resume paused while subtasks run")
+                : language.t("自动续跑已暂停，可交回主 Agent 继续", "Auto-resume paused; hand back to main agent")
+            let allIds = collab.delegations.map(\.id)
+            return CollaborationStatusBannerModel(
+                kind: .autoResumePaused,
+                iconName: "person.2",
+                summary: summary,
+                quotaText: quotaText,
+                actions: [
+                    CollaborationBannerAction(
+                        id: "resume-auto-flow",
+                        title: hasActiveSubtasks
+                            ? language.t("恢复自动续跑", "Resume Auto")
+                            : language.t("交回主 Agent 继续", "Hand Back to Agent"),
+                        kind: .resumeAutoFlow
+                    ),
+                ],
+                canCollapseLocally: !hasActiveSubtasks,
+                usesSoftAlertBorder: false,
+                targetDelegationIds: [],
+                fingerprint: buildTargetFingerprint(
+                    prefix: "auto_resume_paused",
+                    collab: collab,
+                    targetIds: allIds,
+                    delegationsById: delegationsById
+                )
+            )
+        }
+
+        return nil
+    }
+
+    private static func buildLimitReachedBanner(
+        collab: SessionCollaborationState,
+        quotaText: String?,
+        language: ArmilLanguage
+    ) -> CollaborationStatusBannerModel {
+        let targetIds = collab.effectiveBlockedDelegationIds(for: "limit_reached")
+        let summary = compactSummary(
+            detail: collab.blockedDetail,
+            fallback: language.t(
+                "本轮协作委派额度已用完",
+                "Collaboration delegation limit reached"
+            )
+        )
+        let quotaFingerprint = quotaText ?? "\(collab.chainDelegationsUsed ?? 0)/\(collab.activeChainLimit ?? 0)"
+        return CollaborationStatusBannerModel(
+            kind: .limitReached,
+            iconName: "person.2",
+            summary: summary,
+            quotaText: quotaText,
+            actions: [
+                CollaborationBannerAction(
+                    id: "extend-limit",
+                    title: language.t("追加 6 次并继续", "Add 6 & Continue"),
+                    kind: .extendLimit
+                ),
+                CollaborationBannerAction(
+                    id: "dismiss-limit",
+                    title: language.t("不再委派", "Stop Delegating"),
+                    kind: .dismiss(
+                        kind: .limitReached,
+                        delegationIds: targetIds,
+                        resumeParent: false
+                    )
+                ),
+            ],
+            canCollapseLocally: true,
+            usesSoftAlertBorder: false,
+            targetDelegationIds: targetIds,
+            fingerprint: "limit_reached|\(collab.activeChainId ?? "")|\(quotaFingerprint)"
+        )
+    }
+
+    private static func compactSummary(detail: String?, fallback: String) -> String {
+        guard let raw = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return fallback
+        }
+        let firstLine = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? raw
+        return firstLine.count > 120 ? String(firstLine.prefix(119)) + "…" : firstLine
+    }
+
+    private static func targetSignature(
+        ids: [String],
+        collab: SessionCollaborationState,
+        delegationsById: [String: CollaborationDelegation]
+    ) -> String {
+        let failCount = collab.consecutiveFailures ?? 0
+        if ids.isEmpty {
+            let detailToken = collab.blockedDetail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return "none:\(failCount):\(detailToken.prefix(64))"
+        }
+        return ids.sorted().map { id in
+            if let d = delegationsById[id] {
+                let rev = d.task?.revision ?? 0
+                let status = d.status.lowercased()
+                let effectiveFails = collab.consecutiveFailures ?? d.task?.recoveries ?? 0
+                return "\(id)@\(rev):\(status):\(effectiveFails)"
+            }
+            return "\(id)@0:unknown:\(failCount)"
+        }.joined(separator: ",")
+    }
+
+    private static func buildTargetFingerprint(
+        prefix: String,
+        collab: SessionCollaborationState,
+        targetIds: [String],
+        delegationsById: [String: CollaborationDelegation]
+    ) -> String {
+        let sig = targetSignature(ids: targetIds, collab: collab, delegationsById: delegationsById)
+        return "\(prefix)|\(collab.activeChainId ?? "")|\(sig)"
+    }
+}
+
 public enum DelegationDisplaySectionKind: String, CaseIterable, Equatable, Identifiable, Sendable {
     case needsAction
     case active
@@ -2050,21 +2741,41 @@ public enum DelegationListGrouping {
 }
 
 public enum DeepLinkRouter {
-    /// Parses `armil://session/<workItemId>?event=<kind>` (`docs/PROTOCOL.md` §5).
+    /// Parses:
+    /// - `armil://session/<workItemId>?event=<kind>[&host=<hostId>]`
+    /// - `armil://host?host=<hostId>` (host-direct / test push)
     public static func parse(_ url: URL) -> ArmilDeepLink? {
         guard url.scheme?.lowercased() == "armil" else { return nil }
-        guard url.host?.lowercased() == "session" else { return nil }
+        guard let routeHost = url.host?.lowercased() else { return nil }
+
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let hostQueryItem = components?.queryItems?.first(where: { $0.name == "host" })
+        let hasExplicitHostParam = (hostQueryItem != nil)
+        let hostParam = hostQueryItem?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHostId = (hostParam?.isEmpty == false) ? hostParam : nil
+
+        if routeHost == "host" {
+            guard let resolvedHostId else { return nil }
+            return ArmilDeepLink.host(hostId: resolvedHostId)
+        }
+
+        guard routeHost == "session" else { return nil }
 
         let pathComponents = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
         guard let workItemId = pathComponents.first, !workItemId.isEmpty else {
             return nil
         }
 
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let eventRaw = components?.queryItems?.first(where: { $0.name == "event" })?.value
         let event = eventRaw.flatMap(DeepLinkEventKind.init(rawValue:)) ?? .unknown
 
-        return ArmilDeepLink(workItemId: workItemId, event: event)
+        return ArmilDeepLink(
+            workItemId: workItemId,
+            event: event,
+            hostId: resolvedHostId,
+            isHostOnly: false,
+            hasExplicitHostParam: hasExplicitHostParam
+        )
     }
 }
 
@@ -2123,50 +2834,95 @@ public enum SigningExpiryPolicy {
     }
 }
 
-// MARK: - Offline Read-Only Snapshot Cache (Non-Secret Data Only)
+// MARK: - Offline Read-Only Snapshot Cache (Non-Secret Data Only, Host-Bucketed)
 
 public final class SnapshotCacheStore: @unchecked Sendable {
     private let fileURL: URL
+    private let bucketsDirectoryURL: URL
     private let ioQueue = DispatchQueue(label: "dev.armil.snapshot-cache", qos: .utility)
     private let stateLock = NSLock()
-    private var clearGeneration: UInt64 = 0
+    private var clearGenerationByBucket: [String: UInt64] = [:]
+
+    private static let legacyBucketKey = "__legacy__"
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
             self.fileURL = fileURL
+            self.bucketsDirectoryURL = fileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("armil_host_snapshots", isDirectory: true)
         } else {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             self.fileURL = caches.appendingPathComponent("armil_cockpit_snapshot.json")
+            self.bucketsDirectoryURL = caches.appendingPathComponent("armil_host_snapshots", isDirectory: true)
         }
     }
 
-    public func load() -> CockpitSnapshot? {
-        ioQueue.sync {
-            guard let data = try? Data(contentsOf: fileURL) else { return nil }
-            return try? JSONDecoder().decode(CockpitSnapshot.self, from: data)
+    public func load(hostKey: String? = nil) -> CockpitSnapshot? {
+        let targetURL = resolvedFileURL(for: hostKey)
+        return ioQueue.sync {
+            if let data = try? Data(contentsOf: targetURL),
+               let decoded = try? JSONDecoder().decode(CockpitSnapshot.self, from: data) {
+                return decoded
+            }
+            return nil
         }
     }
 
-    public func save(_ snapshot: CockpitSnapshot) {
-        let targetURL = self.fileURL
-        let gen = stateLock.withLock { clearGeneration }
+    public func save(_ snapshot: CockpitSnapshot, hostKey: String? = nil) {
+        let bucket = normalizedBucketKey(hostKey)
+        let targetURL = resolvedFileURL(for: hostKey)
+        let parentDir = targetURL.deletingLastPathComponent()
+        let gen = stateLock.withLock { clearGenerationByBucket[bucket] ?? 0 }
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let stillValid = self.stateLock.withLock { self.clearGeneration == gen }
+            let stillValid = self.stateLock.withLock { (self.clearGenerationByBucket[bucket] ?? 0) == gen }
             guard stillValid else { return }
+            try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            let stillValidBeforeWrite = self.stateLock.withLock { self.clearGeneration == gen }
+            let stillValidBeforeWrite = self.stateLock.withLock { (self.clearGenerationByBucket[bucket] ?? 0) == gen }
             guard stillValidBeforeWrite else { return }
             try? data.write(to: targetURL, options: [.atomic])
         }
     }
 
-    public func clear() {
-        stateLock.withLock { clearGeneration &+= 1 }
-        let targetURL = self.fileURL
+    public func clear(hostKey: String? = nil) {
+        let bucket = normalizedBucketKey(hostKey)
+        stateLock.withLock {
+            clearGenerationByBucket[bucket] = (clearGenerationByBucket[bucket] ?? 0) &+ 1
+        }
+        let targetURL = resolvedFileURL(for: hostKey)
         ioQueue.sync {
             try? FileManager.default.removeItem(at: targetURL)
         }
+    }
+
+    /// Migrates a legacy single-host snapshot file into the first migrated host's bucket once (non-destructively if already present).
+    public func migrateLegacySnapshotIfNeeded(toHostKey hostKey: String) {
+        let targetURL = resolvedFileURL(for: hostKey)
+        let legacyURL = self.fileURL
+        let parentDir = targetURL.deletingLastPathComponent()
+        ioQueue.sync {
+            guard !FileManager.default.fileExists(atPath: targetURL.path),
+                  FileManager.default.fileExists(atPath: legacyURL.path) else { return }
+            try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: legacyURL, to: targetURL)
+        }
+    }
+
+    private func normalizedBucketKey(_ hostKey: String?) -> String {
+        guard let hostKey, !hostKey.isEmpty else { return Self.legacyBucketKey }
+        return hostKey
+    }
+
+    private func resolvedFileURL(for hostKey: String?) -> URL {
+        guard let hostKey, !hostKey.isEmpty else {
+            return fileURL
+        }
+        let safe = hostKey
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return bucketsDirectoryURL.appendingPathComponent("\(safe).json")
     }
 }

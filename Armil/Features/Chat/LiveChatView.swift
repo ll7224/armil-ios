@@ -16,6 +16,8 @@ public struct LiveChatView: View {
     @State private var uploadedAttachments: [AttachmentUploadResponse] = []
     @State private var paginationState = LiveChatPaginationState()
     @State private var viewAuthGeneration: UInt64 = 0
+    @State private var viewHostId: UUID?
+    @State private var viewHostSwitchGeneration: UInt64 = 0
     @State private var hasRequestedInitialLoad: Bool = false
     @State private var isLoadingEarlier: Bool = false
     @State private var isSendingMessage: Bool = false
@@ -36,6 +38,11 @@ public struct LiveChatView: View {
             ArmilColors.canvas.ignoresSafeArea()
 
             if let session = appState.session(by: workItemId) {
+                let composerSlot = ComposerCollaborationSlotPolicy.resolve(
+                    session: session,
+                    dismissedFingerprints: appState.dismissedCollaborationFingerprints(for: session.workItemId),
+                    language: appState.language
+                )
                 VStack(spacing: 0) {
                     if let offlineMsg = appState.offlineBannerMessage {
                         ArmilAlertBanner(message: offlineMsg, actionTitle: appState.t("重试", "Retry"), isStopTone: true) {
@@ -213,11 +220,15 @@ public struct LiveChatView: View {
                                         .disabled(isLoadingEarlier || appState.isOffline)
                                     }
 
+                                    let resolvedActorLabels = appState.effectiveActorLabels(for: session)
+                                    let currentHostBucketKey = appState.activeHostBucketKey ?? "default"
                                     ForEach(Array(displayedTurns.enumerated()), id: \.element.id) { index, turn in
                                         FoldableTurnRow(
                                             turn: turn,
                                             isLatest: index == displayedTurns.count - 1,
                                             isRunning: session.status == .running,
+                                            actorLabels: resolvedActorLabels,
+                                            hostBucketKey: currentHostBucketKey,
                                             onLoadAttachment: { attachmentId in
                                                 await appState.loadAttachment(attachmentId: attachmentId)
                                             },
@@ -294,12 +305,11 @@ public struct LiveChatView: View {
                         }
                     }
 
-                    // Unified Single-Slot Action Dock above composer (bounded height; never stacks multiple full-height cards)
-                    let inlineActions = ChatInlineActionItem.buildQueue(for: session)
-                    if !inlineActions.isEmpty {
-                        ChatInlineActionDock(
+                    // Unified Single-Slot Attention Dock above composer (strictly P0 > P1 > P2; true zero-height when `.none`)
+                    if composerSlot != .none {
+                        ComposerAttentionSlotView(
                             session: session,
-                            items: inlineActions,
+                            slot: composerSlot,
                             onInspectDelegation: { delId in
                                 inspectedDelegation = InspectedDelegationTarget(workItemId: session.workItemId, delegationId: delId)
                             },
@@ -307,10 +317,14 @@ public struct LiveChatView: View {
                                 showSubtasksOverview = true
                             }
                         )
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                     }
 
                     // Permanently Separated Composer Bar
                     let resolvedSlash = appState.slashCommands(for: session)
+                    let capturedUploadHostId = viewHostId ?? appState.activeHostId
+                    let capturedUploadSwitchGen = viewHostSwitchGeneration
+                    let capturedUploadAuthGen = viewAuthGeneration
                     ComposerBar(
                         isAccepted: session.status == .accepted,
                         isDisabled: appState.isMutatingDisabled,
@@ -320,6 +334,12 @@ public struct LiveChatView: View {
                         isUsingFallbackSlashCommands: resolvedSlash.isFallback,
                         slashCatalogError: appState.slashCatalogError,
                         quickReplies: appState.quickReplyItems,
+                        hostBucketKey: appState.activeHostBucketKey ?? "default",
+                        isUploadContextValid: {
+                            appState.activeHostId == capturedUploadHostId
+                                && appState.hostSwitchGeneration == capturedUploadSwitchGen
+                                && appState.sessionAuthGeneration == capturedUploadAuthGen
+                        },
                         text: $composerText,
                         uploadedAttachments: $uploadedAttachments,
                         onOpenSlashPicker: {
@@ -331,7 +351,14 @@ public struct LiveChatView: View {
                             Task { await appState.refreshSlashCatalog() }
                         },
                         onUploadFile: { fileName, data, mimeType in
-                            await appState.uploadAttachment(fileName: fileName, data: data, mimeType: mimeType)
+                            await appState.uploadAttachment(
+                                fileName: fileName,
+                                data: data,
+                                mimeType: mimeType,
+                                expectedHostId: capturedUploadHostId,
+                                expectedSwitchGeneration: capturedUploadSwitchGen,
+                                expectedAuthGeneration: capturedUploadAuthGen
+                            )
                         },
                         onAddQuickReply: { title, prompt in
                             appState.addQuickReply(title: title, prompt: prompt)
@@ -353,6 +380,7 @@ public struct LiveChatView: View {
                                 if ok && appState.sessionAuthGeneration == capturedGen {
                                     composerText = ""
                                     uploadedAttachments = []
+                                    appState.setStagedAttachments([], for: workItemId)
                                     appState.clearDraft(for: workItemId, authGen: capturedGen)
                                 }
                             }
@@ -376,6 +404,7 @@ public struct LiveChatView: View {
                         }
                     )
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerSlot)
                 .sheet(isPresented: $showModelAgentSheet) {
                     ModelAgentSheet(workItemId: workItemId)
                         .environment(appState)
@@ -404,6 +433,9 @@ public struct LiveChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             viewAuthGeneration = appState.sessionAuthGeneration
+            viewHostId = appState.activeHostId
+            viewHostSwitchGeneration = appState.hostSwitchGeneration
+            uploadedAttachments = appState.stagedAttachments(for: workItemId)
             let restoredDraft = appState.draftText(for: workItemId)
             if !appState.chatDraftPrefill.isEmpty {
                 composerText = ChatDraftStore.mergedDraft(existing: restoredDraft, prefill: appState.chatDraftPrefill)
@@ -451,9 +483,16 @@ public struct LiveChatView: View {
         }()) { _, newKey in
             paginationState.reconcile(executionKey: newKey)
         }
+        .onChange(of: uploadedAttachments) { _, newAttachments in
+            guard appState.sessionAuthGeneration == viewAuthGeneration else { return }
+            appState.setStagedAttachments(newAttachments, for: workItemId)
+        }
         .onDisappear {
             draftSaveTask?.cancel()
             appState.saveDraft(composerText, for: workItemId, authGen: viewAuthGeneration)
+            if appState.sessionAuthGeneration == viewAuthGeneration {
+                appState.setStagedAttachments(uploadedAttachments, for: workItemId)
+            }
             appState.stopSessionStream()
         }
     }

@@ -103,16 +103,19 @@ public enum SessionTurnMerger {
     }
 }
 
-/// Fast in-memory LRU + lightweight disk cache for per-session full detail payloads (`workItemId`).
-/// Stores non-secret session conversation turns in `Caches/armil_sessions/` and clears on device revocation.
+/// Fast in-memory LRU + lightweight disk cache for per-session full detail payloads (`workItemId`),
+/// strictly bucketed by `hostKey` (`SavedHost.id`) so multi-host sessions never leak across Macs.
 public final class SessionDetailCache: @unchecked Sendable {
     private let directoryURL: URL
     private let maxMemoryEntries: Int
     private let ioQueue = DispatchQueue(label: "dev.armil.session-detail-cache", qos: .utility)
     private let lock = NSLock()
-    private var clearGeneration: UInt64 = 0
+    private var clearGenerationByBucket: [String: UInt64] = [:]
+    private var globalClearGeneration: UInt64 = 0
     private var memory: [String: CockpitSession] = [:]
     private var lruOrder: [String] = []
+
+    private static let defaultBucketKey = "__default__"
 
     public init(directoryURL: URL? = nil, maxMemoryEntries: Int = 24) {
         if let directoryURL {
@@ -125,20 +128,25 @@ public final class SessionDetailCache: @unchecked Sendable {
         self.maxMemoryEntries = maxMemoryEntries
     }
 
-    public func memorySession(for workItemId: String) -> CockpitSession? {
+    public func memorySession(for workItemId: String, hostKey: String? = nil) -> CockpitSession? {
+        let memKey = compositeKey(workItemId: workItemId, hostKey: hostKey)
         lock.lock()
         defer { lock.unlock() }
-        guard let hit = memory[workItemId] else { return nil }
-        touchLocked(workItemId)
+        guard let hit = memory[memKey] else { return nil }
+        touchLocked(memKey)
         return hit
     }
 
-    public func load(for workItemId: String) -> CockpitSession? {
-        if let hit = memorySession(for: workItemId) {
+    public func load(for workItemId: String, hostKey: String? = nil) -> CockpitSession? {
+        if let hit = memorySession(for: workItemId, hostKey: hostKey) {
             return hit
         }
-        let gen = lock.withLock { clearGeneration }
-        let fileURL = fileURL(for: workItemId)
+        let bucket = normalizedBucket(hostKey)
+        let memKey = compositeKey(workItemId: workItemId, hostKey: hostKey)
+        let (globalGen, bucketGen) = lock.withLock {
+            (globalClearGeneration, clearGenerationByBucket[bucket] ?? 0)
+        }
+        let fileURL = fileURL(for: workItemId, hostKey: hostKey)
         let decoded: CockpitSession? = ioQueue.sync {
             guard let data = try? Data(contentsOf: fileURL) else { return nil }
             return try? JSONDecoder().decode(CockpitSession.self, from: data)
@@ -146,37 +154,62 @@ public final class SessionDetailCache: @unchecked Sendable {
         guard let decoded else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        guard clearGeneration == gen else { return nil }
-        memory[workItemId] = decoded
-        touchLocked(workItemId)
+        guard globalClearGeneration == globalGen,
+              (clearGenerationByBucket[bucket] ?? 0) == bucketGen else { return nil }
+        memory[memKey] = decoded
+        touchLocked(memKey)
         return decoded
     }
 
-    public func save(_ session: CockpitSession) {
+    public func save(_ session: CockpitSession, hostKey: String? = nil) {
         guard !session.workItemId.isEmpty, !session.turns.isEmpty else { return }
+        let bucket = normalizedBucket(hostKey)
+        let memKey = compositeKey(workItemId: session.workItemId, hostKey: hostKey)
         lock.lock()
-        let gen = clearGeneration
-        memory[session.workItemId] = session
-        touchLocked(session.workItemId)
+        let globalGen = globalClearGeneration
+        let bucketGen = clearGenerationByBucket[bucket] ?? 0
+        memory[memKey] = session
+        touchLocked(memKey)
         lock.unlock()
 
-        let dir = directoryURL
-        let targetURL = fileURL(for: session.workItemId)
+        let targetURL = fileURL(for: session.workItemId, hostKey: hostKey)
+        let dir = targetURL.deletingLastPathComponent()
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let stillValid = self.lock.withLock { self.clearGeneration == gen }
+            let stillValid = self.lock.withLock {
+                self.globalClearGeneration == globalGen && (self.clearGenerationByBucket[bucket] ?? 0) == bucketGen
+            }
             guard stillValid else { return }
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             guard let data = try? JSONEncoder().encode(session) else { return }
-            let stillValidBeforeWrite = self.lock.withLock { self.clearGeneration == gen }
+            let stillValidBeforeWrite = self.lock.withLock {
+                self.globalClearGeneration == globalGen && (self.clearGenerationByBucket[bucket] ?? 0) == bucketGen
+            }
             guard stillValidBeforeWrite else { return }
             try? data.write(to: targetURL, options: [.atomic])
         }
     }
 
+    /// Clears ONLY the specified host's cached session details without touching other hosts.
+    public func clear(hostKey: String) {
+        let bucket = normalizedBucket(hostKey)
+        let prefix = "\(bucket)|"
+        lock.lock()
+        clearGenerationByBucket[bucket] = (clearGenerationByBucket[bucket] ?? 0) &+ 1
+        memory = memory.filter { !$0.key.hasPrefix(prefix) }
+        lruOrder.removeAll { $0.hasPrefix(prefix) }
+        lock.unlock()
+
+        let dir = bucketDirectoryURL(for: hostKey)
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     public func clearAll() {
         lock.lock()
-        clearGeneration &+= 1
+        globalClearGeneration &+= 1
+        clearGenerationByBucket.removeAll()
         memory.removeAll()
         lruOrder.removeAll()
         lock.unlock()
@@ -186,10 +219,29 @@ public final class SessionDetailCache: @unchecked Sendable {
         }
     }
 
-    private func fileURL(for workItemId: String) -> URL {
+    private func normalizedBucket(_ hostKey: String?) -> String {
+        guard let hostKey, !hostKey.isEmpty else { return Self.defaultBucketKey }
+        return hostKey
+    }
+
+    private func compositeKey(workItemId: String, hostKey: String?) -> String {
+        "\(normalizedBucket(hostKey))|\(workItemId)"
+    }
+
+    private func bucketDirectoryURL(for hostKey: String?) -> URL {
+        guard let hostKey, !hostKey.isEmpty else {
+            return directoryURL
+        }
+        let safeHost = hostKey
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return directoryURL.appendingPathComponent("host_\(safeHost)", isDirectory: true)
+    }
+
+    private func fileURL(for workItemId: String, hostKey: String?) -> URL {
         let safe = workItemId.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        return directoryURL.appendingPathComponent("\(safe).json")
+        return bucketDirectoryURL(for: hostKey).appendingPathComponent("\(safe).json")
     }
 
     private func touchLocked(_ id: String) {

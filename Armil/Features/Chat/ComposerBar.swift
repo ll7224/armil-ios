@@ -22,6 +22,8 @@ public struct ComposerBar: View {
     public let isUsingFallbackSlashCommands: Bool
     public let slashCatalogError: String?
     public let quickReplies: [QuickReplyItem]
+    public let hostBucketKey: String
+    public let isUploadContextValid: () -> Bool
     @Binding public var text: String
     @Binding public var uploadedAttachments: [AttachmentUploadResponse]
     public let onOpenSlashPicker: () -> Void
@@ -43,6 +45,7 @@ public struct ComposerBar: View {
     #endif
     @State private var isUploading = false
     @State private var uploadError: String?
+    @State private var uploadTask: Task<Void, Never>?
     @FocusState private var isComposerFocused: Bool
     #if os(iOS)
     @State private var speechController = SpeechInputController()
@@ -57,6 +60,8 @@ public struct ComposerBar: View {
         isUsingFallbackSlashCommands: Bool = false,
         slashCatalogError: String? = nil,
         quickReplies: [QuickReplyItem] = [],
+        hostBucketKey: String = "default",
+        isUploadContextValid: @escaping () -> Bool = { true },
         text: Binding<String>,
         uploadedAttachments: Binding<[AttachmentUploadResponse]>,
         onOpenSlashPicker: @escaping () -> Void = {},
@@ -75,6 +80,8 @@ public struct ComposerBar: View {
         self.isUsingFallbackSlashCommands = isUsingFallbackSlashCommands
         self.slashCatalogError = slashCatalogError
         self.quickReplies = quickReplies
+        self.hostBucketKey = hostBucketKey
+        self.isUploadContextValid = isUploadContextValid
         self._text = text
         self._uploadedAttachments = uploadedAttachments
         self.onOpenSlashPicker = onOpenSlashPicker
@@ -106,7 +113,16 @@ public struct ComposerBar: View {
             }
             #endif
         }
+        .onChange(of: hostBucketKey) { _, _ in
+            uploadTask?.cancel()
+            uploadTask = nil
+            #if canImport(UIKit)
+            localThumbnails.removeAll()
+            #endif
+        }
         .onDisappear {
+            uploadTask?.cancel()
+            uploadTask = nil
             #if os(iOS)
             if speechController.isRecording {
                 speechController.cancel()
@@ -264,7 +280,8 @@ public struct ComposerBar: View {
             guard !newItems.isEmpty else { return }
             let picked = newItems
             selectedPhotoItems = []
-            Task { await handlePickedPhotos(picked) }
+            uploadTask?.cancel()
+            uploadTask = Task { await handlePickedPhotos(picked) }
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -272,7 +289,8 @@ public struct ComposerBar: View {
             allowsMultipleSelection: true
         ) { result in
             guard case .success(let urls) = result, !urls.isEmpty else { return }
-            Task { await handlePickedFiles(Array(urls.prefix(4))) }
+            uploadTask?.cancel()
+            uploadTask = Task { await handlePickedFiles(Array(urls.prefix(4))) }
         }
     }
 
@@ -804,31 +822,40 @@ public struct ComposerBar: View {
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
+        guard isUploadContextValid() else { return }
         uploadError = nil
         isUploading = true
         defer { isUploading = false }
 
+        let capturedBucket = hostBucketKey
         let formatter = DateFormatter()
         formatter.dateFormat = "HHmmss"
         let stamp = formatter.string(from: Date())
 
         for (idx, item) in items.enumerated() {
+            guard !Task.isCancelled, isUploadContextValid() else { return }
             guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
-                uploadError = lang.t("无法读取所选照片。", "Unable to read the selected photo.")
+                if !Task.isCancelled && isUploadContextValid() {
+                    uploadError = lang.t("无法读取所选照片。", "Unable to read the selected photo.")
+                }
                 continue
             }
 
+            guard !Task.isCancelled, isUploadContextValid() else { return }
             let prepared = await Task.detached(priority: .userInitiated) {
                 Self.prepareImageForUpload(rawData: rawData, stamp: stamp, index: idx)
             }.value
+            guard !Task.isCancelled, isUploadContextValid() else { return }
             if let uploaded = await onUploadFile(prepared.fileName, prepared.data, prepared.mimeType) {
+                guard !Task.isCancelled, isUploadContextValid() else { return }
                 uploadedAttachments.append(uploaded)
                 #if canImport(UIKit)
                 if let thumb = await ArmilThumbnailCache.shared.decodeThumbnail(
                     data: prepared.data,
-                    cacheKey: "chip-\(uploaded.id)",
+                    cacheKey: "\(capturedBucket)|chip-\(uploaded.id)",
                     maxPixelDimension: 84
                 ) {
+                    guard !Task.isCancelled, isUploadContextValid() else { return }
                     localThumbnails[uploaded.id] = thumb
                 }
                 #endif
@@ -837,27 +864,35 @@ public struct ComposerBar: View {
     }
 
     private func handlePickedFiles(_ urls: [URL]) async {
+        guard isUploadContextValid() else { return }
         uploadError = nil
         isUploading = true
         defer { isUploading = false }
 
+        let capturedBucket = hostBucketKey
         for url in urls {
+            guard !Task.isCancelled, isUploadContextValid() else { return }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? Data(contentsOf: url) else {
-                uploadError = lang.t("无法读取文件：\(url.lastPathComponent)", "Unable to read file: \(url.lastPathComponent)")
+                if !Task.isCancelled && isUploadContextValid() {
+                    uploadError = lang.t("无法读取文件：\(url.lastPathComponent)", "Unable to read file: \(url.lastPathComponent)")
+                }
                 continue
             }
+            guard !Task.isCancelled, isUploadContextValid() else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
             if let uploaded = await onUploadFile(url.lastPathComponent, data, mime) {
+                guard !Task.isCancelled, isUploadContextValid() else { return }
                 uploadedAttachments.append(uploaded)
                 #if canImport(UIKit)
                 if uploaded.isImage || (mime?.hasPrefix("image/") == true),
                    let thumb = await ArmilThumbnailCache.shared.decodeThumbnail(
                        data: data,
-                       cacheKey: "chip-\(uploaded.id)",
+                       cacheKey: "\(capturedBucket)|chip-\(uploaded.id)",
                        maxPixelDimension: 84
                    ) {
+                    guard !Task.isCancelled, isUploadContextValid() else { return }
                     localThumbnails[uploaded.id] = thumb
                 }
                 #endif

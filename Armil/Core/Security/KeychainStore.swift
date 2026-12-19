@@ -41,20 +41,52 @@ public protocol KeychainStoreProtocol: Sendable {
     func loadCredentials() throws -> StoredCredentials?
     func saveCredentials(_ credentials: StoredCredentials) throws
     func clearCredentials() throws
+
+    func loadCredentials(account: String) throws -> StoredCredentials?
+    func saveCredentials(_ credentials: StoredCredentials, account: String) throws
+    func clearCredentials(account: String) throws
+}
+
+public extension KeychainStoreProtocol {
+    func loadCredentials(account: String) throws -> StoredCredentials? {
+        try loadCredentials()
+    }
+
+    func saveCredentials(_ credentials: StoredCredentials, account: String) throws {
+        try saveCredentials(credentials)
+    }
+
+    func clearCredentials(account: String) throws {
+        try clearCredentials()
+    }
 }
 
 /// Hardware-backed Keychain store using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
 /// Never persists bearer tokens (`aos_dev_*`) into UserDefaults, plists, or logs.
 public final class KeychainStore: KeychainStoreProtocol, @unchecked Sendable {
-    private let service: String
-    private let account: String
+    public static let legacyPrimaryAccount = "primary-device"
 
-    public init(service: String = "dev.armil.credentials", account: String = "primary-device") {
+    private let service: String
+    private let defaultAccount: String
+
+    public init(service: String = "dev.armil.credentials", account: String = KeychainStore.legacyPrimaryAccount) {
         self.service = service
-        self.account = account
+        self.defaultAccount = account
     }
 
     public func loadCredentials() throws -> StoredCredentials? {
+        try loadCredentials(account: defaultAccount)
+    }
+
+    public func saveCredentials(_ credentials: StoredCredentials) throws {
+        try saveCredentials(credentials, account: defaultAccount)
+    }
+
+    public func clearCredentials() throws {
+        try clearCredentials(account: defaultAccount)
+    }
+
+    public func loadCredentials(account: String) throws -> StoredCredentials? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -74,15 +106,31 @@ public final class KeychainStore: KeychainStoreProtocol, @unchecked Sendable {
         return try JSONDecoder().decode(StoredCredentials.self, from: data)
     }
 
-    public func saveCredentials(_ credentials: StoredCredentials) throws {
+    public func saveCredentials(_ credentials: StoredCredentials, account: String) throws {
         guard let data = try? JSONEncoder().encode(credentials) else {
             throw KeychainError.encodingFailed
         }
 
-        // Remove any prior item first so accessibility attributes update atomically.
-        try clearCredentials()
+        // Update atomically via `SecItemUpdate` first so a write failure never deletes an existing token.
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributesToUpdate: [String: Any] = [
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
 
-        let query: [String: Any] = [
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainError.unexpectedStatus(updateStatus)
+        }
+
+        let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -90,13 +138,13 @@ public final class KeychainStore: KeychainStoreProtocol, @unchecked Sendable {
             kSecValueData as String: data,
         ]
 
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.unexpectedStatus(status)
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(addStatus)
         }
     }
 
-    public func clearCredentials() throws {
+    public func clearCredentials(account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -110,32 +158,59 @@ public final class KeychainStore: KeychainStoreProtocol, @unchecked Sendable {
     }
 }
 
-/// Thread-safe in-memory KeychainStore for unit tests & previews.
+/// Thread-safe multi-account in-memory KeychainStore for unit tests & previews.
 public final class InMemoryKeychainStore: KeychainStoreProtocol, @unchecked Sendable {
     private let lock = NSLock()
-    private var credentials: StoredCredentials?
+    private let defaultAccount: String
+    private var credentialsByAccount: [String: StoredCredentials] = [:]
     public private(set) var clearCount: Int = 0
+    public private(set) var clearCountByAccount: [String: Int] = [:]
 
-    public init(initial: StoredCredentials? = nil) {
-        self.credentials = initial
+    public init(
+        initial: StoredCredentials? = nil,
+        defaultAccount: String = KeychainStore.legacyPrimaryAccount
+    ) {
+        self.defaultAccount = defaultAccount
+        if let initial {
+            self.credentialsByAccount[defaultAccount] = initial
+        }
     }
 
     public func loadCredentials() throws -> StoredCredentials? {
-        lock.lock()
-        defer { lock.unlock() }
-        return credentials
+        try loadCredentials(account: defaultAccount)
     }
 
     public func saveCredentials(_ credentials: StoredCredentials) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        self.credentials = credentials
+        try saveCredentials(credentials, account: defaultAccount)
     }
 
     public func clearCredentials() throws {
+        try clearCredentials(account: defaultAccount)
+    }
+
+    public func loadCredentials(account: String) throws -> StoredCredentials? {
         lock.lock()
         defer { lock.unlock() }
-        credentials = nil
+        return credentialsByAccount[account]
+    }
+
+    public func saveCredentials(_ credentials: StoredCredentials, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        credentialsByAccount[account] = credentials
+    }
+
+    public func clearCredentials(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        credentialsByAccount.removeValue(forKey: account)
         clearCount += 1
+        clearCountByAccount[account, default: 0] += 1
+    }
+
+    public func allAccounts() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(credentialsByAccount.keys)
     }
 }

@@ -41,16 +41,95 @@ public struct InspectedDelegationTarget: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum PairingConflictKind: Equatable, Sendable {
+    /// Newly paired `hostId` matches an existing `SavedHost` at a different endpoint.
+    case sameHostIdDifferentEndpoint(existingHost: SavedHost, newEndpoint: String)
+    /// Existing `SavedHost` at the same endpoint now reports a different `hostId`.
+    case endpointHostIdMismatch(existingHost: SavedHost, incomingHostId: String, incomingHostName: String)
+}
+
+public struct PendingPairingConflict: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let kind: PairingConflictKind
+    public let endpoint: ValidatedEndpoint
+    public let credentials: StoredCredentials
+    public let whoAmI: WhoAmIResponse?
+    public let healthCapabilities: HealthCapabilities?
+    public let snapshot: CockpitSnapshot
+    public let incomingHostId: String?
+    public let incomingHostName: String
+    public let actor: String
+
+    public init(
+        id: UUID = UUID(),
+        kind: PairingConflictKind,
+        endpoint: ValidatedEndpoint,
+        credentials: StoredCredentials,
+        whoAmI: WhoAmIResponse?,
+        healthCapabilities: HealthCapabilities?,
+        snapshot: CockpitSnapshot,
+        incomingHostId: String?,
+        incomingHostName: String,
+        actor: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.endpoint = endpoint
+        self.credentials = credentials
+        self.whoAmI = whoAmI
+        self.healthCapabilities = healthCapabilities
+        self.snapshot = snapshot
+        self.incomingHostId = incomingHostId
+        self.incomingHostName = incomingHostName
+        self.actor = actor
+    }
+}
+
+public enum PairingCompletionResult: Equatable, Sendable {
+    case completed
+    case requiresConfirmation(PendingPairingConflict)
+}
+
+public enum PairingConflictResolution: Equatable, Sendable {
+    /// Update the existing host's endpoint & token (best-effort unbind old endpoint).
+    case updateExistingEndpointAndUnbindOld
+    /// Keep the newly paired host as a separate `SavedHost` entry.
+    case keepAsNewHost
+    /// Confirm replacing the host at the same endpoint with the new `hostId` (clears old caches).
+    case replaceMismatchedHost
+    /// Cancel pairing and best-effort unbind the newly minted token.
+    case cancel
+}
+
+public enum HostUnbindOutcome: Equatable, Sendable {
+    case removed
+    case remoteUnbindFailed(reason: String)
+}
+
+public struct HostIdentityMismatchState: Equatable, Sendable {
+    public let host: SavedHost
+    public let expectedHostId: String
+    public let reportedHostId: String
+
+    public init(host: SavedHost, expectedHostId: String, reportedHostId: String) {
+        self.host = host
+        self.expectedHostId = expectedHostId
+        self.reportedHostId = reportedHostId
+    }
+}
+
 @Observable
 @MainActor
 public final class AppState {
     // Dependencies
     public let api: ArmilAPIClientProtocol
     public let keychain: KeychainStoreProtocol
+    public let hostStore: HostRegistryStore
     public let sseClient: SSEClient
     public let snapshotCache: SnapshotCacheStore
     public let sessionDetailCache: SessionDetailCache
     public let draftStore: ChatDraftStore
+    public let pendingAttachmentStore: PendingAttachmentDraftStore
     public let quickReplyStore: QuickReplyStore
     public let modelPreferences: ModelPreferenceStore
     public let notificationManager: ArmilNotificationManager
@@ -58,6 +137,94 @@ public final class AppState {
     // Root Routing & Launch
     public var rootRoute: AppRootRoute = .coldLaunch
     public var coldLaunchState: ColdLaunchDisplayState = .handshaking
+
+    // Multi-Host Registry & Switching (`MH-IOS-01 ~ MH-IOS-04`)
+    public var savedHosts: [SavedHost] = []
+    public var activeHostId: UUID?
+    public var hostSwitchGeneration: UInt64 = 0
+    public var hostProbesById: [UUID: HostLiveProbeState] = [:]
+    public var isProbingHosts: Bool = false
+    public var showHostSwitcherSheet: Bool = false
+    public var showAddHostQRScanner: Bool = false
+    public var showAddHostManualPair: Bool = false
+    public var rePairTargetHost: SavedHost?
+    public var activeHostRevokedMessage: String?
+    public var activeHostIdentityMismatch: HostIdentityMismatchState?
+    public var pendingPairingConflict: PendingPairingConflict?
+
+    public var activeHost: SavedHost? {
+        guard let activeHostId else { return savedHosts.first }
+        return savedHosts.first(where: { $0.id == activeHostId }) ?? savedHosts.first
+    }
+
+    public var activeHostBucketKey: String? {
+        activeHost?.bucketKey
+    }
+
+    public var activeSSEHostKey: String {
+        activeHost?.bucketKey ?? "default"
+    }
+
+    public var activeHostKeychainAccount: String {
+        activeHost?.keychainAccount ?? KeychainStore.legacyPrimaryAccount
+    }
+
+    public var activeHostCredentialRevision: Int {
+        activeHost?.credentialRevision ?? 1
+    }
+
+    public var activeHostDisplayName: String {
+        if let activeHost {
+            return activeHost.displayName
+        }
+        if let name = whoAmI?.hostName, !name.isEmpty {
+            return name
+        }
+        if let name = credentials?.hostName, !name.isEmpty {
+            return name
+        }
+        return "Mac Core"
+    }
+
+    /// Strictly `true` only when the active host's Core advertises `capabilities.multiHost == true`.
+    /// Once validated in the current session, relies strictly on live `/health` capabilities (never stale cache).
+    public var supportsMultiHost: Bool {
+        if hasValidatedCurrentSession {
+            return healthCapabilities?.supportsMultiHost ?? false
+        }
+        if let live = healthCapabilities?.multiHost {
+            return live
+        }
+        return activeHost?.supportsMultiHost ?? false
+    }
+
+    /// Merged `actorLabels` (`mobile:<id>` / `desktop:<id>` -> device display name) from `/cockpit` and `/cockpit/sessions/:id`.
+    public func effectiveActorLabels(for session: CockpitSession? = nil) -> [String: String] {
+        var merged = snapshot.actorLabels
+        if let sessionLabels = session?.actorLabels {
+            for (k, v) in sessionLabels {
+                merged[k] = v
+            }
+        }
+        return merged
+    }
+
+    public func captureAsyncToken() -> HostAsyncToken? {
+        guard let host = activeHost else { return nil }
+        return HostAsyncToken(
+            hostId: host.id,
+            switchGeneration: hostSwitchGeneration,
+            credentialRevision: host.credentialRevision
+        )
+    }
+
+    public func isAsyncTokenCurrent(_ token: HostAsyncToken) -> Bool {
+        token.matches(
+            activeHostId: activeHostId,
+            currentSwitchGeneration: hostSwitchGeneration,
+            currentCredentialRevision: activeHost?.credentialRevision
+        )
+    }
 
     // Authenticated Session Identity
     public var credentials: StoredCredentials?
@@ -152,6 +319,9 @@ public final class AppState {
     public var unconfirmedApprovalWorkItemIds: Set<String> = []
     public var signingExpiry: SigningExpiryStatus
     public var busyWorkItemIds: Set<String> = []
+    /// Per-host, per-session locally collapsed collaboration notice fingerprints (`×` button).
+    /// Key format: `"\(hostBucketKey)::\(workItemId)"`.
+    public var dismissedCollaborationFingerprintsByKey: [String: Set<String>] = [:]
 
     // In-memory attachment cache (avoids refetching thumbnails while scrolling)
     private var attachmentCache: [String: DownloadedAttachment] = [:]
@@ -205,23 +375,46 @@ public final class AppState {
     public init(
         api: ArmilAPIClientProtocol = URLSessionAPIClient(),
         keychain: KeychainStoreProtocol = KeychainStore(),
+        hostStore: HostRegistryStore? = nil,
         sseClient: SSEClient = SSEClient(),
         snapshotCache: SnapshotCacheStore = SnapshotCacheStore(),
         sessionDetailCache: SessionDetailCache = SessionDetailCache(),
         draftStore: ChatDraftStore = ChatDraftStore(),
+        pendingAttachmentStore: PendingAttachmentDraftStore = PendingAttachmentDraftStore(),
         quickReplyStore: QuickReplyStore = QuickReplyStore(),
         modelPreferences: ModelPreferenceStore = ModelPreferenceStore(),
         notificationManager: ArmilNotificationManager = ArmilNotificationManager()
     ) {
         self.api = api
         self.keychain = keychain
+        // Use an isolated ephemeral HostRegistryStore when tests inject an InMemoryKeychainStore
+        // without passing an explicit HostRegistryStore, preventing cross-test UserDefaults bleed.
+        let resolvedHostStore: HostRegistryStore = {
+            if let hostStore { return hostStore }
+            if keychain is InMemoryKeychainStore {
+                let suiteName = "dev.armil.test.hosts.\(UUID().uuidString)"
+                let suite = UserDefaults(suiteName: suiteName) ?? .standard
+                return HostRegistryStore(defaults: suite, storageKey: "hosts")
+            }
+            return HostRegistryStore()
+        }()
+        self.hostStore = resolvedHostStore
         self.sseClient = sseClient
         self.snapshotCache = snapshotCache
         self.sessionDetailCache = sessionDetailCache
         self.draftStore = draftStore
+        self.pendingAttachmentStore = pendingAttachmentStore
         self.quickReplyStore = quickReplyStore
         self.modelPreferences = modelPreferences
         self.notificationManager = notificationManager
+
+        // Zero-friction legacy single-host upgrade (`MH-IOS-01`)
+        if let migrated = resolvedHostStore.migrateLegacyCredentialsIfNeeded(keychain: keychain) {
+            snapshotCache.migrateLegacySnapshotIfNeeded(toHostKey: migrated.bucketKey)
+            draftStore.migrateLegacyDraftsIfNeeded(toHostKey: migrated.bucketKey)
+        }
+        self.savedHosts = resolvedHostStore.hosts
+        self.activeHostId = resolvedHostStore.activeHost?.id
 
         let info = Bundle.main.infoDictionary
         let plistTimestamp = (info?["ArmilBuildTimestamp"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,7 +433,7 @@ public final class AppState {
             self.queueDisplayMode = savedMode
         }
 
-        self.draftWorkItemIds = draftStore.allDraftWorkItemIds()
+        self.draftWorkItemIds = draftStore.allDraftWorkItemIds(hostKey: self.activeHost?.bucketKey)
         self.quickReplyItems = quickReplyStore.allItems(language: self.language)
         self.notificationManager.onOpenDeepLink = { [weak self] url in
             self?.handleDeepLink(url)
@@ -310,8 +503,8 @@ public final class AppState {
     /// so users can immediately diagnose cellular/VPN latency or exact failing endpoints.
     public func runConnectionDiagnostics() async {
         guard !isRunningDiagnostics else { return }
-        let stored = credentials ?? (try? keychain.loadCredentials())
-        guard let stored, let endpoint = try? EndpointValidator.validate(stored.endpointOrigin) else {
+        let stored = credentials ?? (try? keychain.loadCredentials(account: activeHostKeychainAccount))
+        guard let stored, let endpoint = try? EndpointValidator.validateStoredEndpoint(stored.endpointOrigin) else {
             return
         }
         let startAuthGen = authGeneration
@@ -425,7 +618,8 @@ public final class AppState {
     }
 
     private func hydrateSessionFromCacheIfRicher(workItemId: String) {
-        if let mem = sessionDetailCache.memorySession(for: workItemId) {
+        let hostKey = activeHostBucketKey
+        if let mem = sessionDetailCache.memorySession(for: workItemId, hostKey: hostKey) {
             mergeCachedDetailIntoSnapshot(mem)
             return
         }
@@ -434,7 +628,7 @@ public final class AppState {
         let startAuthGen = authGeneration
         Task { [weak self] in
             let diskSession = await Task.detached(priority: .userInitiated) {
-                let loaded = cache.load(for: workItemId)
+                let loaded = cache.load(for: workItemId, hostKey: hostKey)
                 if let loaded {
                     for turn in loaded.turns.suffix(8) {
                         for event in turn.events where event.kind == "assistant" || event.kind == "commentary" {
@@ -508,7 +702,69 @@ public final class AppState {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
     }
 
-    // MARK: - Cold Launch & Stale-While-Revalidate Handshake (M-IOS-01)
+    // MARK: - Cold Launch & Stale-While-Revalidate Handshake (M-IOS-01 & MH-IOS-01/03)
+
+    private func syncHostRegistrySnapshot() {
+        savedHosts = hostStore.hosts
+        activeHostId = hostStore.activeHost?.id
+    }
+
+    private func backfillActiveHostMetadata(
+        hostId: UUID?,
+        reportedCoreHostId: String?,
+        hostName: String?,
+        deviceId: String?,
+        actor: String?,
+        capabilities: HealthCapabilities?,
+        hasFreshCapabilities: Bool = false
+    ) -> Bool {
+        guard let hostId, let current = hostStore.host(by: hostId) else { return true }
+        let verification = HostTrustAnchor.verifyPinnedHostId(host: current, reportedHostId: reportedCoreHostId)
+        if case .mismatch(let expected, let actual) = verification {
+            handleHostIdentityMismatch(host: current, expectedHostId: expected, reportedHostId: actual)
+            return false
+        }
+        _ = hostStore.mutateHost(id: hostId) { host in
+            if case .needsBackfill(let newCoreId) = verification {
+                host.hostId = newCoreId
+            }
+            if let hostName, !hostName.isEmpty {
+                host.hostName = hostName
+            }
+            if let deviceId, !deviceId.isEmpty {
+                host.deviceId = deviceId
+            }
+            if let actor, !actor.isEmpty {
+                host.actor = actor
+            }
+            if hasFreshCapabilities {
+                host.capabilitiesCache = capabilities
+            } else if let capabilities {
+                host.capabilitiesCache = capabilities
+            }
+            host.status = .active
+            host.lastConnectedAt = Date()
+        }
+        syncHostRegistrySnapshot()
+        return true
+    }
+
+    private func handleHostIdentityMismatch(host: SavedHost, expectedHostId: String, reportedHostId: String) {
+        authGeneration &+= 1
+        hostSwitchGeneration &+= 1
+        stopSSE()
+        resyncDebounceTask?.cancel()
+        deferredAuxiliaryTask?.cancel()
+        isValidatingCachedSession = false
+        hasValidatedCurrentSession = false
+        snapshot = CockpitSnapshot()
+        activeHostIdentityMismatch = HostIdentityMismatchState(
+            host: host,
+            expectedHostId: expectedHostId,
+            reportedHostId: reportedHostId
+        )
+        rootRoute = .cockpit
+    }
 
     public func performColdLaunchHandshake(resetConnections: Bool = false) async {
         guard !isHandshaking else { return }
@@ -520,19 +776,68 @@ public final class AppState {
             await sseClient.resetConnections(cancelInFlight: true)
         }
 
+        if savedHosts.isEmpty {
+            if let migrated = hostStore.migrateLegacyCredentialsIfNeeded(keychain: keychain) {
+                snapshotCache.migrateLegacySnapshotIfNeeded(toHostKey: migrated.bucketKey)
+                draftStore.migrateLegacyDraftsIfNeeded(toHostKey: migrated.bucketKey)
+            }
+            syncHostRegistrySnapshot()
+        }
+
+        // If a deep link targeting another bound Mac launched the app, switch to that host
+        // before attempting handshake so an offline default host cannot block the deep link.
+        if let pending = pendingDeepLink,
+           case .switchToHost(let targetHost, _) = DeepLinkHostResolutionPolicy.resolve(
+               link: pending,
+               savedHosts: savedHosts,
+               activeHostId: activeHostId
+           ) {
+            _ = hostStore.setActiveHost(id: targetHost.id)
+            syncHostRegistrySnapshot()
+            draftWorkItemIds = draftStore.allDraftWorkItemIds(hostKey: targetHost.bucketKey)
+        }
+
         let startAuthGen = authGeneration
+        let currentActiveHost = activeHost
+        let targetAccount = activeHostKeychainAccount
+        let targetBucketKey = activeHostBucketKey
+        let targetSSEHostKey = activeSSEHostKey
+        let capturedHostId = currentActiveHost?.id
+        let capturedRevision = currentActiveHost?.credentialRevision ?? 1
+
+        // If an active SavedHost is already locally marked `.revoked`, stay inside cockpit
+        // and present the local host recovery view instead of dumping to first-run onboarding.
+        if let currentActiveHost, currentActiveHost.status == .revoked {
+            credentials = nil
+            validatedEndpoint = try? EndpointValidator.validateStoredEndpoint(currentActiveHost.endpoint)
+            healthCapabilities = currentActiveHost.capabilitiesCache
+            snapshot = CockpitSnapshot()
+            hasValidatedCurrentSession = false
+            isValidatingCachedSession = false
+            activeHostRevokedMessage = t(
+                "该设备在「\(currentActiveHost.displayName)」上的授权已失效，请重新配对或切换至其他已绑定 Mac。",
+                "Authorization on \(currentActiveHost.displayName) was revoked. Pair again or switch to another bound Mac."
+            )
+            rootRoute = .cockpit
+            consumePendingDeepLinkIfReady()
+            return
+        }
 
         // Fast Stale-While-Revalidate path: returning paired devices with a cached snapshot enter Cockpit
         // immediately (< 50ms) in read-only validating mode while verifying health/whoami and fetching fresh state
         // in arrival order. Fast 401 revocation or health failure cancels slow remaining probes immediately.
         if !resetConnections,
-           let stored = try? keychain.loadCredentials(),
-           let endpoint = try? EndpointValidator.validate(stored.endpointOrigin),
-           let cached = snapshotCache.load(),
+           let stored = try? keychain.loadCredentials(account: targetAccount),
+           let endpoint = try? EndpointValidator.validateStoredEndpoint(stored.endpointOrigin),
+           (currentActiveHost == nil || (try? HostTrustAnchor.verifyTokenBinding(host: currentActiveHost!, credentials: stored, targetEndpoint: endpoint)) != nil),
+           let cached = snapshotCache.load(hostKey: targetBucketKey),
            (!cached.sessions.isEmpty || !cached.projects.isEmpty) {
             guard authGeneration == startAuthGen else { return }
             credentials = stored
             validatedEndpoint = endpoint
+            healthCapabilities = currentActiveHost?.capabilitiesCache
+            activeHostRevokedMessage = nil
+            activeHostIdentityMismatch = nil
             snapshot = cached
             isOffline = false
             isReadOnlyCacheMode = false
@@ -559,6 +864,7 @@ public final class AppState {
             var healthValidated = false
             var whoAmIValidated = false
             var pendingUpdatedCreds: StoredCredentials?
+            var bufferedCockpit: (CockpitSnapshot, Int)?
             var terminatedEarly = false
 
             await withTaskGroup(of: SWRProbeOutcome.self) { group in
@@ -592,6 +898,19 @@ public final class AppState {
                     case .whoAmI(let res):
                         switch res {
                         case .success(let identity):
+                            guard self.backfillActiveHostMetadata(
+                                hostId: capturedHostId,
+                                reportedCoreHostId: identity.hostId,
+                                hostName: identity.hostName,
+                                deviceId: identity.deviceId,
+                                actor: identity.actor,
+                                capabilities: nil,
+                                hasFreshCapabilities: false
+                            ) else {
+                                group.cancelAll()
+                                terminatedEarly = true
+                                return
+                            }
                             whoAmIValidated = true
                             self.whoAmI = identity
                             let updated = StoredCredentials(
@@ -607,6 +926,17 @@ public final class AppState {
                             if healthValidated {
                                 self.hasValidatedCurrentSession = true
                                 self.isValidatingCachedSession = false
+                                if let (fresh, elapsedMs) = bufferedCockpit {
+                                    bufferedCockpit = nil
+                                    await self.commitCockpitSnapshot(
+                                        fresh,
+                                        elapsedMs: elapsedMs,
+                                        requestOrder: swrCockpitOrder,
+                                        startedMutationGens: startedMutationGens,
+                                        startedSessionEpochs: startedSessionEpochs,
+                                        startAuthGen: startAuthGen
+                                    )
+                                }
                                 if self.sseTask == nil {
                                     self.startSSE()
                                 }
@@ -616,8 +946,8 @@ public final class AppState {
                             terminatedEarly = true
                             self.isValidatingCachedSession = false
                             self.hasValidatedCurrentSession = false
-                            if let apiErr = err as? ArmilAPIError, apiErr.isRevokedOrUnauthorized {
-                                self.handleRevocation(message: apiErr.localizedDescription)
+                            if let apiErr = err as? ArmilAPIError, apiErr.isConfirmedTokenInvalidation {
+                                self.handleScopedAuthError(apiErr, hostId: capturedHostId, credentialRevision: capturedRevision)
                             } else {
                                 self.isOffline = true
                                 self.isReadOnlyCacheMode = true
@@ -645,12 +975,36 @@ public final class AppState {
                                 self.startSSE()
                                 return
                             }
+                            guard self.backfillActiveHostMetadata(
+                                hostId: capturedHostId,
+                                reportedCoreHostId: health.response.hostId,
+                                hostName: nil,
+                                deviceId: nil,
+                                actor: nil,
+                                capabilities: health.response.capabilities,
+                                hasFreshCapabilities: true
+                            ) else {
+                                group.cancelAll()
+                                terminatedEarly = true
+                                return
+                            }
                             healthValidated = true
                             self.latencyMs = health.latencyMs
                             self.healthCapabilities = health.response.capabilities
                             if whoAmIValidated {
                                 self.hasValidatedCurrentSession = true
                                 self.isValidatingCachedSession = false
+                                if let (fresh, elapsedMs) = bufferedCockpit {
+                                    bufferedCockpit = nil
+                                    await self.commitCockpitSnapshot(
+                                        fresh,
+                                        elapsedMs: elapsedMs,
+                                        requestOrder: swrCockpitOrder,
+                                        startedMutationGens: startedMutationGens,
+                                        startedSessionEpochs: startedSessionEpochs,
+                                        startAuthGen: startAuthGen
+                                    )
+                                }
                                 if self.sseTask == nil {
                                     self.startSSE()
                                 }
@@ -671,21 +1025,27 @@ public final class AppState {
                     case .cockpit(let res):
                         switch res {
                         case .success(let (fresh, elapsedMs)):
-                            await self.commitCockpitSnapshot(
-                                fresh,
-                                elapsedMs: elapsedMs,
-                                requestOrder: swrCockpitOrder,
-                                startedMutationGens: startedMutationGens,
-                                startedSessionEpochs: startedSessionEpochs,
-                                startAuthGen: startAuthGen
-                            )
+                            // Hold cockpit commit until BOTH /health and /whoami verify pinned hostId
+                            // so a mismatched host can never merge into or overwrite old caches.
+                            if healthValidated && whoAmIValidated {
+                                await self.commitCockpitSnapshot(
+                                    fresh,
+                                    elapsedMs: elapsedMs,
+                                    requestOrder: swrCockpitOrder,
+                                    startedMutationGens: startedMutationGens,
+                                    startedSessionEpochs: startedSessionEpochs,
+                                    startAuthGen: startAuthGen
+                                )
+                            } else {
+                                bufferedCockpit = (fresh, elapsedMs)
+                            }
                         case .failure(let err):
-                            if let apiErr = err as? ArmilAPIError, apiErr.isRevokedOrUnauthorized {
+                            if let apiErr = err as? ArmilAPIError, apiErr.isConfirmedTokenInvalidation {
                                 group.cancelAll()
                                 terminatedEarly = true
                                 self.isValidatingCachedSession = false
                                 self.hasValidatedCurrentSession = false
-                                self.handleRevocation(message: apiErr.localizedDescription)
+                                self.handleScopedAuthError(apiErr, hostId: capturedHostId, credentialRevision: capturedRevision)
                                 return
                             }
                             // Non-401 cockpit failure (e.g. timeout) does not abort fast health/whoami validation;
@@ -701,7 +1061,7 @@ public final class AppState {
 
             if let updatedCreds = pendingUpdatedCreds {
                 credentials = updatedCreds
-                try? keychain.saveCredentials(updatedCreds)
+                try? keychain.saveCredentials(updatedCreds, account: targetAccount)
             }
             if healthValidated && whoAmIValidated {
                 hasValidatedCurrentSession = true
@@ -718,17 +1078,38 @@ public final class AppState {
         }
 
         coldLaunchState = .handshaking
-        let initialStoredCreds = try? keychain.loadCredentials()
-        let cached = snapshotCache.load()
+        let initialStoredCreds = try? keychain.loadCredentials(account: targetAccount)
+        let cached = snapshotCache.load(hostKey: targetBucketKey)
         let machine = ColdLaunchHandshakeMachine(api: api, keychain: keychain)
-        let outcome = await machine.run(cachedSnapshot: cached, persistKeychainChanges: false)
+        let outcome = await machine.run(
+            cachedSnapshot: cached,
+            persistKeychainChanges: false,
+            keychainAccount: targetAccount
+        )
         guard authGeneration == startAuthGen else { return }
 
         switch outcome {
         case .unpaired:
+            if let currentActiveHost {
+                // Host exists in registry but its Keychain token is missing -> local recovery view, never wipe other hosts.
+                _ = hostStore.mutateHost(id: currentActiveHost.id) { $0.status = .revoked }
+                syncHostRegistrySnapshot()
+                credentials = nil
+                validatedEndpoint = try? EndpointValidator.validateStoredEndpoint(currentActiveHost.endpoint)
+                snapshot = CockpitSnapshot()
+                hasValidatedCurrentSession = false
+                isValidatingCachedSession = false
+                activeHostRevokedMessage = t(
+                    "「\(currentActiveHost.displayName)」的钥匙串凭据不可用，请重新配对或切换主机。",
+                    "Keychain credentials for \(currentActiveHost.displayName) are unavailable. Pair again or switch hosts."
+                )
+                rootRoute = .cockpit
+                return
+            }
             authGeneration &+= 1
+            hostSwitchGeneration &+= 1
             stopSSE()
-            try? keychain.clearCredentials()
+            // Do NOT clear Keychain on `.unpaired`: a transient Keychain read error must never destroy a stored token.
             credentials = nil
             validatedEndpoint = nil
             whoAmI = nil
@@ -749,12 +1130,20 @@ public final class AppState {
             rootRoute = .pairing(revocationBanner: nil)
 
         case .revoked(let message):
-            handleRevocation(message: message)
+            handleScopedRevocation(
+                hostId: capturedHostId,
+                expectedCredentialRevision: capturedRevision,
+                message: message
+            )
 
         case .offline(let stored, let reason, let cachedSnapshot):
             print("[Armil] ColdLaunch offline for \(stored.endpointOrigin): \(reason)")
             credentials = stored
-            validatedEndpoint = try? EndpointValidator.validate(stored.endpointOrigin)
+            validatedEndpoint = try? EndpointValidator.validateStoredEndpoint(stored.endpointOrigin)
+            if let capturedHostId {
+                _ = hostStore.mutateHost(id: capturedHostId) { $0.status = .unreachable }
+                syncHostRegistrySnapshot()
+            }
             isOffline = true
             isValidatingCachedSession = false
             hasValidatedCurrentSession = false
@@ -765,15 +1154,42 @@ public final class AppState {
             }
             coldLaunchState = .offline(reason: reason, hasCachedSnapshot: cachedSnapshot != nil)
 
-        case .authenticated(let stored, let identity, let freshSnapshot, let latency, let capabilities):
+        case .authenticated(let stored, let identity, let freshSnapshot, let latency, let capabilities, let healthHostId):
+            // Verify BOTH /health hostId and /whoami hostId against pinned hostId (and against each other).
+            if let hId = healthHostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hId.isEmpty {
+                guard backfillActiveHostMetadata(
+                    hostId: capturedHostId,
+                    reportedCoreHostId: hId,
+                    hostName: nil,
+                    deviceId: nil,
+                    actor: nil,
+                    capabilities: capabilities,
+                    hasFreshCapabilities: true
+                ) else {
+                    return
+                }
+            }
+            guard backfillActiveHostMetadata(
+                hostId: capturedHostId,
+                reportedCoreHostId: identity.hostId,
+                hostName: identity.hostName,
+                deviceId: identity.deviceId,
+                actor: identity.actor,
+                capabilities: capabilities,
+                hasFreshCapabilities: true
+            ) else {
+                return
+            }
             if stored != initialStoredCreds {
-                try? keychain.saveCredentials(stored)
+                try? keychain.saveCredentials(stored, account: targetAccount)
             }
             credentials = stored
-            validatedEndpoint = try? EndpointValidator.validate(stored.endpointOrigin)
+            validatedEndpoint = try? EndpointValidator.validateStoredEndpoint(stored.endpointOrigin)
             whoAmI = identity
             latencyMs = latency
             healthCapabilities = capabilities
+            activeHostRevokedMessage = nil
+            activeHostIdentityMismatch = nil
             let usedCachedFallback = (cached != nil && freshSnapshot == cached)
             let sanitizedSessions = freshSnapshot.sessions.map { approvalGuard.sanitizing($0) }
             let cleanSnapshot = CockpitSnapshot(
@@ -781,15 +1197,16 @@ public final class AppState {
                 agents: freshSnapshot.agents,
                 engines: freshSnapshot.engines,
                 sessions: sanitizedSessions,
-                latestEventSeq: freshSnapshot.latestEventSeq
+                latestEventSeq: freshSnapshot.latestEventSeq,
+                actorLabels: freshSnapshot.actorLabels
             )
             snapshot = cleanSnapshot
-            snapshotCache.save(cleanSnapshot)
+            snapshotCache.save(cleanSnapshot, hostKey: targetBucketKey)
             if !usedCachedFallback {
                 lastCockpitRefreshAt = Date()
             }
             if let seq = cleanSnapshot.latestEventSeq {
-                await sseClient.seedLastEventId(String(seq), for: "/api/v1/events")
+                await sseClient.seedLastEventId(String(seq), for: "/api/v1/events", hostKey: targetSSEHostKey)
                 guard authGeneration == startAuthGen else { return }
             }
             isOffline = false
@@ -831,7 +1248,7 @@ public final class AppState {
     }
 
     public func enterOfflineCachedQueue() {
-        guard let cached = snapshotCache.load() else { return }
+        guard let cached = snapshotCache.load(hostKey: activeHostBucketKey) else { return }
         snapshot = cached
         isOffline = true
         isReadOnlyCacheMode = true
@@ -841,12 +1258,19 @@ public final class AppState {
         startSSE()
     }
 
-    // MARK: - Pairing Completion (M-IOS-01)
+    // MARK: - Pairing Completion & Multi-Host Management (`MH-IOS-01 ~ MH-IOS-03`)
 
-    public func completePairing(rawEndpoint: String, code: String) async throws {
+    /// Pairs a Mac Core endpoint using an independent unauthenticated, non-redirecting `POST /api/v1/auth/pair`.
+    /// Never wipes or disturbs other already-bound hosts if pairing fails!
+    @discardableResult
+    public func completePairing(
+        rawEndpoint: String,
+        code: String,
+        rePairTargetHostId: UUID? = nil
+    ) async throws -> PairingCompletionResult {
         let endpoint: ValidatedEndpoint
         do {
-            endpoint = try EndpointValidator.validate(rawEndpoint)
+            endpoint = try EndpointValidator.normalizeHostEndpoint(rawEndpoint)
         } catch let err as EndpointValidationError {
             throw ArmilAPIError.invalidEndpoint(err)
         }
@@ -863,18 +1287,327 @@ public final class AppState {
             appVersion: currentAppVersion()
         )
 
-        authGeneration &+= 1
+        // Independent pairing & verification BEFORE mutating existing host state or caches.
+        let pairResponse = try await api.pairDevice(endpoint: endpoint, request: pairRequest)
+
+        let freshSnapshot = try await api.fetchCockpit(endpoint: endpoint, token: pairResponse.token, limit: 2)
+
+        let identity: WhoAmIResponse?
+        do {
+            identity = try await api.whoAmI(endpoint: endpoint, token: pairResponse.token)
+        } catch let error as ArmilAPIError where error.isConfirmedTokenInvalidation {
+            throw error
+        } catch {
+            identity = nil
+        }
+
+        let healthResult = try await api.checkHealth(endpoint: endpoint)
+        try HealthValidationPolicy.validate(healthResult.response)
+
+        let resolvedHostId = pairResponse.hostId ?? identity?.hostId ?? healthResult.response.hostId
+        let resolvedHostName: String = {
+            if let name = pairResponse.hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            if let name = identity?.hostName.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            return endpoint.host
+        }()
+
+        let finalCreds = StoredCredentials(
+            endpointOrigin: endpoint.origin,
+            token: pairResponse.token,
+            deviceId: pairResponse.deviceId,
+            deviceName: pairResponse.deviceName,
+            hostName: resolvedHostName
+        )
+
+        let decision = HostPairingReconciliationPolicy.evaluate(
+            existingHosts: hostStore.hosts,
+            normalizedEndpoint: endpoint.origin,
+            incomingHostId: resolvedHostId,
+            incomingHostName: resolvedHostName,
+            rePairTargetHostId: rePairTargetHostId
+        )
+
+        switch decision {
+        case .confirmSameHostIdDifferentEndpoint(let existingHost, let newEndpoint):
+            let conflict = PendingPairingConflict(
+                kind: .sameHostIdDifferentEndpoint(existingHost: existingHost, newEndpoint: newEndpoint),
+                endpoint: endpoint,
+                credentials: finalCreds,
+                whoAmI: identity,
+                healthCapabilities: healthResult.response.capabilities,
+                snapshot: freshSnapshot,
+                incomingHostId: resolvedHostId,
+                incomingHostName: resolvedHostName,
+                actor: pairResponse.actor
+            )
+            pendingPairingConflict = conflict
+            return .requiresConfirmation(conflict)
+
+        case .confirmEndpointHostIdMismatch(let existingHost, let incomingHostId, let incomingHostName):
+            let conflict = PendingPairingConflict(
+                kind: .endpointHostIdMismatch(
+                    existingHost: existingHost,
+                    incomingHostId: incomingHostId,
+                    incomingHostName: incomingHostName
+                ),
+                endpoint: endpoint,
+                credentials: finalCreds,
+                whoAmI: identity,
+                healthCapabilities: healthResult.response.capabilities,
+                snapshot: freshSnapshot,
+                incomingHostId: incomingHostId,
+                incomingHostName: incomingHostName,
+                actor: pairResponse.actor
+            )
+            pendingPairingConflict = conflict
+            return .requiresConfirmation(conflict)
+
+        case .updateExisting(let existingId):
+            guard let updatedHost = try hostStore.updateHostCredentials(
+                id: existingId,
+                newEndpoint: endpoint.origin,
+                hostId: resolvedHostId,
+                hostName: resolvedHostName,
+                deviceId: pairResponse.deviceId,
+                actor: pairResponse.actor,
+                capabilities: healthResult.response.capabilities,
+                overwriteCapabilities: true,
+                credentials: finalCreds,
+                keychain: keychain,
+                makeActive: true
+            ) else {
+                return .completed
+            }
+            await activatePairedHost(
+                updatedHost,
+                endpoint: endpoint,
+                credentials: finalCreds,
+                whoAmI: identity,
+                capabilities: healthResult.response.capabilities,
+                snapshot: freshSnapshot
+            )
+            return .completed
+
+        case .createNew:
+            let newHost = SavedHost(
+                hostId: resolvedHostId,
+                endpoint: endpoint.origin,
+                hostName: resolvedHostName,
+                deviceId: pairResponse.deviceId,
+                actor: pairResponse.actor,
+                credentialRevision: 1,
+                status: .active,
+                capabilitiesCache: healthResult.response.capabilities,
+                lastConnectedAt: Date()
+            )
+            let saved = try hostStore.addHost(
+                newHost,
+                credentials: finalCreds,
+                keychain: keychain,
+                makeActive: true
+            )
+            await activatePairedHost(
+                saved,
+                endpoint: endpoint,
+                credentials: finalCreds,
+                whoAmI: identity,
+                capabilities: healthResult.response.capabilities,
+                snapshot: freshSnapshot
+            )
+            return .completed
+        }
+    }
+
+    public func resolvePairingConflict(_ resolution: PairingConflictResolution) async throws {
+        guard let conflict = pendingPairingConflict else { return }
+        pendingPairingConflict = nil
+
+        switch resolution {
+        case .cancel:
+            // Best-effort unbind the unused newly minted token on the remote host.
+            let apiClient = self.api
+            let ep = conflict.endpoint
+            let tok = conflict.credentials.token
+            Task {
+                try? await apiClient.unpairCurrentDevice(endpoint: ep, token: tok, timeoutSeconds: 2.0)
+            }
+
+        case .keepAsNewHost:
+            let newHost = SavedHost(
+                hostId: conflict.incomingHostId,
+                endpoint: conflict.endpoint.origin,
+                hostName: conflict.incomingHostName,
+                deviceId: conflict.credentials.deviceId,
+                actor: conflict.actor,
+                credentialRevision: 1,
+                status: .active,
+                capabilitiesCache: conflict.healthCapabilities,
+                lastConnectedAt: Date()
+            )
+            let saved = try hostStore.addHost(
+                newHost,
+                credentials: conflict.credentials,
+                keychain: keychain,
+                makeActive: true
+            )
+            await activatePairedHost(
+                saved,
+                endpoint: conflict.endpoint,
+                credentials: conflict.credentials,
+                whoAmI: conflict.whoAmI,
+                capabilities: conflict.healthCapabilities,
+                snapshot: conflict.snapshot
+            )
+
+        case .updateExistingEndpointAndUnbindOld:
+            guard case .sameHostIdDifferentEndpoint(let existingHost, _) = conflict.kind else { return }
+            let oldEndpoint = try? EndpointValidator.validateStoredEndpoint(existingHost.endpoint)
+            let oldCreds = try? keychain.loadCredentials(account: existingHost.keychainAccount)
+            let verifiedOldUnbindToken: String?
+            if let oldEndpoint,
+               let oldCreds,
+               (try? HostTrustAnchor.verifyTokenBinding(host: existingHost, credentials: oldCreds, targetEndpoint: oldEndpoint)) != nil {
+                verifiedOldUnbindToken = oldCreds.token
+            } else {
+                verifiedOldUnbindToken = nil
+            }
+
+            guard let updatedHost = try hostStore.updateHostCredentials(
+                id: existingHost.id,
+                newEndpoint: conflict.endpoint.origin,
+                hostId: conflict.incomingHostId,
+                hostName: conflict.incomingHostName,
+                deviceId: conflict.credentials.deviceId,
+                actor: conflict.actor,
+                capabilities: conflict.healthCapabilities,
+                overwriteCapabilities: true,
+                credentials: conflict.credentials,
+                keychain: keychain,
+                makeActive: true
+            ) else { return }
+
+            if let oldEndpoint, let oldToken = verifiedOldUnbindToken {
+                let apiClient = self.api
+                Task {
+                    try? await apiClient.unpairCurrentDevice(endpoint: oldEndpoint, token: oldToken, timeoutSeconds: 2.0)
+                }
+            }
+
+            await activatePairedHost(
+                updatedHost,
+                endpoint: conflict.endpoint,
+                credentials: conflict.credentials,
+                whoAmI: conflict.whoAmI,
+                capabilities: conflict.healthCapabilities,
+                snapshot: conflict.snapshot
+            )
+
+        case .replaceMismatchedHost:
+            guard case .endpointHostIdMismatch(let existingHost, let incomingHostId, let incomingHostName) = conflict.kind else { return }
+            // Refuse reusing ANY old cache when endpoint now serves a different hostId!
+            clearBucketedCaches(forHostKey: existingHost.bucketKey)
+            await sseClient.resetLastEventId(hostKey: existingHost.bucketKey)
+
+            guard let updatedHost = try hostStore.updateHostCredentials(
+                id: existingHost.id,
+                newEndpoint: conflict.endpoint.origin,
+                hostId: incomingHostId,
+                hostName: incomingHostName,
+                deviceId: conflict.credentials.deviceId,
+                actor: conflict.actor,
+                capabilities: conflict.healthCapabilities,
+                overwriteCapabilities: true,
+                credentials: conflict.credentials,
+                keychain: keychain,
+                makeActive: true
+            ) else { return }
+
+            await activatePairedHost(
+                updatedHost,
+                endpoint: conflict.endpoint,
+                credentials: conflict.credentials,
+                whoAmI: conflict.whoAmI,
+                capabilities: conflict.healthCapabilities,
+                snapshot: conflict.snapshot
+            )
+        }
+    }
+
+    private func activatePairedHost(
+        _ host: SavedHost,
+        endpoint: ValidatedEndpoint,
+        credentials finalCreds: StoredCredentials,
+        whoAmI identity: WhoAmIResponse?,
+        capabilities: HealthCapabilities?,
+        snapshot freshSnapshot: CockpitSnapshot
+    ) async {
+        resetInMemoryActiveHostRuntime(cancelConnections: true)
+        syncHostRegistrySnapshot()
+        rePairTargetHost = nil
+        activeHostRevokedMessage = nil
+        activeHostIdentityMismatch = nil
+
         let pairingAuthGen = authGeneration
+        if let seq = freshSnapshot.latestEventSeq {
+            await sseClient.seedLastEventId(String(seq), for: "/api/v1/events", hostKey: host.bucketKey)
+            guard authGeneration == pairingAuthGen else { return }
+        }
+
+        self.credentials = finalCreds
+        self.validatedEndpoint = endpoint
+        self.whoAmI = identity
+        self.healthCapabilities = capabilities
+        self.snapshot = freshSnapshot
+        self.snapshotCache.save(freshSnapshot, hostKey: host.bucketKey)
+        self.draftWorkItemIds = draftStore.allDraftWorkItemIds(hostKey: host.bucketKey)
+        self.lastCockpitRefreshAt = Date()
+        self.isOffline = false
+        self.isReadOnlyCacheMode = false
+        self.isValidatingCachedSession = false
+        self.hasValidatedCurrentSession = true
+        self.lastCommittedCockpitSeq = freshSnapshot.latestEventSeq
+        self.lastCommittedCockpitRequestOrder = nextCockpitRequestOrder()
+        self.offlineBannerMessage = nil
+        self.lastConnectionError = nil
+        self.diagnosticReport = nil
+        self.conflictBannerMessage = nil
+        self.selectedChatWorkItemId = nil
+        self.selectedDiffWorkItemId = nil
+        self.activeQueueIndex = 0
+        self.rootRoute = .cockpit
+        syncLocalAlertsAndBadge()
+
+        startSSE()
+        scheduleDeferredAuxiliaryRefresh()
+        consumePendingDeepLinkIfReady()
+    }
+
+    /// Resets ONLY active in-memory view/runtime state and cancels in-flight SSE & HTTP tasks.
+    /// Does NOT delete other hosts' or previous host's bucketed disk caches, drafts, or `Last-Event-ID`.
+    private func resetInMemoryActiveHostRuntime(cancelConnections: Bool) {
+        authGeneration &+= 1
+        hostSwitchGeneration &+= 1
         stopSSE()
         resyncDebounceTask?.cancel()
+        resyncDebounceTask = nil
         deferredAuxiliaryTask?.cancel()
+        deferredAuxiliaryTask = nil
+        pathReconnectDebounceTask?.cancel()
+        pathReconnectDebounceTask = nil
         for task in inFlightSessionTasks.values { task.cancel() }
         inFlightSessionTasks.removeAll()
         inFlightSessionTaskTokens.removeAll()
         cockpitFetchToken = nil
+        isRefreshingCockpit = false
+        needsAnotherCockpitRefresh = false
         lastCommittedCockpitSeq = nil
         lastCommittedCockpitRequestOrder = 0
         hasValidatedCurrentSession = false
+        isValidatingCachedSession = false
         sessionStreamRevision.removeAll()
         sessionAuthoritativeEpoch.removeAll()
         dirtyAuthoritativeResyncWorkItemIds.removeAll()
@@ -882,102 +1615,334 @@ public final class AppState {
         sessionMutationGen.removeAll()
         delegationMutationGen.removeAll()
         approvalGuard.clearAll()
+        loadingSessionIds.removeAll()
+        hydratedSessionIds.removeAll()
+        busyWorkItemIds.removeAll()
+        busyDelegationIds.removeAll()
+        lastFullFetchAt.removeAll()
+        lastCockpitRefreshAt = nil
+        lastAuxiliaryRefreshAt = nil
+        attachmentCache.removeAll()
+        attachmentCacheOrder.removeAll()
+        engineFullViews = []
+        collaborationPresets = []
+        slashCatalog = SlashCatalogResponse()
+        slashCatalogError = nil
+        keepAwakeStatus = nil
+        pushRelaySettings = nil
+        inspectedDelegation = nil
         delegationDetailsById = [:]
         collaborationRoutesByStageId = [:]
-        snapshotCache.clear()
-        sessionDetailCache.clearAll()
-        draftStore.clearAll()
-        draftWorkItemIds = []
         chatDraftPrefill = ""
-
-        let pairResponse = try await api.pairDevice(endpoint: endpoint, request: pairRequest)
-        guard authGeneration == pairingAuthGen else { return }
-
-        let stored = StoredCredentials(
-            endpointOrigin: endpoint.origin,
-            token: pairResponse.token,
-            deviceId: pairResponse.deviceId,
-            deviceName: pairResponse.deviceName,
-            hostName: nil
-        )
-
-        // Immediately verify authenticated cockpit, identity, and health BEFORE persisting credentials
-        // or marking the session validated. Never swallow 401/revocation or unhealthy core responses.
-        let freshSnapshot = try await api.fetchCockpit(endpoint: endpoint, token: stored.token, limit: 2)
-        guard authGeneration == pairingAuthGen else { return }
-
-        let identity: WhoAmIResponse?
-        do {
-            identity = try await api.whoAmI(endpoint: endpoint, token: stored.token)
-        } catch let error as ArmilAPIError where error.isRevokedOrUnauthorized {
-            if authGeneration == pairingAuthGen {
-                try? keychain.clearCredentials()
-                hasValidatedCurrentSession = false
-            }
-            throw error
-        } catch {
-            identity = nil
-        }
-        guard authGeneration == pairingAuthGen else { return }
-
-        do {
-            let healthResult = try await api.checkHealth(endpoint: endpoint)
-            guard authGeneration == pairingAuthGen else { return }
-            try HealthValidationPolicy.validate(healthResult.response)
-            healthCapabilities = healthResult.response.capabilities
-        } catch let error as ArmilAPIError where error.isRevokedOrUnauthorized {
-            if authGeneration == pairingAuthGen {
-                try? keychain.clearCredentials()
-                hasValidatedCurrentSession = false
-            }
-            throw error
-        } catch {
-            if authGeneration == pairingAuthGen {
-                try? keychain.clearCredentials()
-                hasValidatedCurrentSession = false
-            }
-            throw error
-        }
-        guard authGeneration == pairingAuthGen else { return }
-
-        if let seq = freshSnapshot.latestEventSeq {
-            await sseClient.seedLastEventId(String(seq), for: "/api/v1/events")
-            guard authGeneration == pairingAuthGen else { return }
-        }
-
-        let finalCreds = StoredCredentials(
-            endpointOrigin: endpoint.origin,
-            token: stored.token,
-            deviceId: stored.deviceId,
-            deviceName: stored.deviceName,
-            hostName: identity?.hostName
-        )
-        try keychain.saveCredentials(finalCreds)
-        credentials = finalCreds
-        validatedEndpoint = endpoint
-        whoAmI = identity
-        snapshot = freshSnapshot
-        snapshotCache.save(freshSnapshot)
-        lastCockpitRefreshAt = Date()
+        selectedChatWorkItemId = nil
+        selectedDiffWorkItemId = nil
+        activeQueueIndex = 0
+        queueFilter = .all
+        latencyMs = nil
         isOffline = false
         isReadOnlyCacheMode = false
-        isValidatingCachedSession = false
-        hasValidatedCurrentSession = true
-        lastCommittedCockpitSeq = freshSnapshot.latestEventSeq
-        lastCommittedCockpitRequestOrder = nextCockpitRequestOrder()
         offlineBannerMessage = nil
         lastConnectionError = nil
         diagnosticReport = nil
         conflictBannerMessage = nil
-        selectedChatWorkItemId = nil
-        selectedDiffWorkItemId = nil
-        activeQueueIndex = 0
+        notificationManager.resetTracking()
+        if cancelConnections {
+            api.resetConnections(cancelInFlight: true)
+            Task { await sseClient.resetConnections(cancelInFlight: true) }
+        }
+    }
+
+    public static func safeHostFileComponent(_ hostKey: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let sanitized = hostKey.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let result = String(sanitized)
+        return result.isEmpty ? "default" : result
+    }
+
+    private func clearBucketedCaches(forHostKey hostKey: String?) {
+        snapshotCache.clear(hostKey: hostKey)
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let hostKey {
+            sessionDetailCache.clear(hostKey: hostKey)
+            draftStore.clearAll(hostKey: hostKey)
+            pendingAttachmentStore.clearHost(hostKey: hostKey)
+            let prefix = "\(hostKey)::"
+            dismissedCollaborationFingerprintsByKey = dismissedCollaborationFingerprintsByKey.filter { !$0.key.hasPrefix(prefix) }
+            let previewDir = tmpDir.appendingPathComponent(
+                "armil-preview-\(Self.safeHostFileComponent(hostKey))",
+                isDirectory: true
+            )
+            try? FileManager.default.removeItem(at: previewDir)
+        } else {
+            sessionDetailCache.clearAll()
+            draftStore.clearAll()
+            pendingAttachmentStore.clearAll()
+            dismissedCollaborationFingerprintsByKey.removeAll()
+            if let contents = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                for url in contents where url.lastPathComponent.hasPrefix("armil-preview-") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    /// Unified single-active SSE host switch (`MH-IOS-03`):
+    /// Immediately bumps `hostSwitchGeneration`, cancels all in-flight SSE & HTTP work on the old host,
+    /// loads the target host's bucketed cache/drafts/Keychain credentials, and activates single-active SSE.
+    public func switchHost(to targetHostId: UUID, force: Bool = false) async {
+        guard let target = hostStore.host(by: targetHostId) else { return }
+        if !force,
+           activeHostId == targetHostId,
+           rootRoute == .cockpit,
+           activeHostRevokedMessage == nil,
+           activeHostIdentityMismatch == nil,
+           credentials != nil,
+           validatedEndpoint?.origin == target.endpoint {
+            consumePendingDeepLinkIfReady()
+            return
+        }
+
+        resetInMemoryActiveHostRuntime(cancelConnections: true)
+        _ = hostStore.setActiveHost(id: targetHostId)
+        syncHostRegistrySnapshot()
+
+        let startAuthGen = authGeneration
+        let capturedRevision = target.credentialRevision
+        let targetBucket = target.bucketKey
+        draftWorkItemIds = draftStore.allDraftWorkItemIds(hostKey: targetBucket)
+        healthCapabilities = target.capabilitiesCache
+        whoAmI = nil
+        activeHostIdentityMismatch = nil
+
+        guard let endpoint = try? EndpointValidator.validateStoredEndpoint(target.endpoint) else {
+            credentials = nil
+            validatedEndpoint = nil
+            snapshot = CockpitSnapshot()
+            activeHostRevokedMessage = t("该主机的地址无效，请重新配对。", "Invalid host endpoint. Please pair again.")
+            rootRoute = .cockpit
+            return
+        }
+        validatedEndpoint = endpoint
+
+        let storedCreds = try? keychain.loadCredentials(account: target.keychainAccount)
+        guard target.status != .revoked,
+              let storedCreds,
+              (try? HostTrustAnchor.verifyTokenBinding(host: target, credentials: storedCreds, targetEndpoint: endpoint)) != nil else {
+            credentials = nil
+            snapshot = CockpitSnapshot()
+            activeHostRevokedMessage = t(
+                "「\(target.displayName)」的授权已吊销或凭据缺失，请重新扫码配对或切换至其他已绑定 Mac。",
+                "Authorization on \(target.displayName) was revoked. Pair again or switch to another bound Mac."
+            )
+            rootRoute = .cockpit
+            return
+        }
+
+        activeHostRevokedMessage = nil
+        credentials = storedCreds
+        if let cached = snapshotCache.load(hostKey: targetBucket) {
+            snapshot = cached
+        } else {
+            snapshot = CockpitSnapshot()
+        }
+        isValidatingCachedSession = true
+        hasValidatedCurrentSession = false
         rootRoute = .cockpit
         syncLocalAlertsAndBadge()
 
-        startSSE()
-        scheduleDeferredAuxiliaryRefresh()
-        consumePendingDeepLinkIfReady()
+        let validated = await revalidateCachedSessionIfNeeded(authGen: startAuthGen)
+        guard authGeneration == startAuthGen else { return }
+
+        if validated {
+            await refreshCockpitSnapshot()
+            guard authGeneration == startAuthGen else { return }
+            startSSE()
+            scheduleDeferredAuxiliaryRefresh()
+            consumePendingDeepLinkIfReady()
+        } else if activeHostRevokedMessage == nil && activeHostIdentityMismatch == nil {
+            // Host is offline: show cached snapshot for this host with retry option.
+            _ = hostStore.mutateHost(id: targetHostId) { $0.status = .unreachable }
+            syncHostRegistrySnapshot()
+            isOffline = true
+            isReadOnlyCacheMode = true
+            offlineBannerMessage = t("「\(target.displayName)」离线 · 显示缓存，重连中", "\(target.displayName) offline · Showing cache")
+            startSSE()
+            consumePendingDeepLinkIfReady()
+        }
+        _ = capturedRevision
+    }
+
+    /// Concurrently probes all bound hosts (2s timeout) obeying legacy Core compatibility:
+    /// NEVER calls `/api/v1/host/summary` when `capabilities.multiHost != true`.
+    /// Non-active host failures or `401`s only update that host's status row without disturbing the active cockpit.
+    public func probeAllSavedHosts() async {
+        let hostsSnapshot = hostStore.hosts
+        guard !hostsSnapshot.isEmpty else { return }
+        guard !isProbingHosts else { return }
+        isProbingHosts = true
+        defer { isProbingHosts = false }
+
+        for host in hostsSnapshot {
+            if hostProbesById[host.id] == nil {
+                hostProbesById[host.id] = HostLiveProbeState(
+                    hostLocalId: host.id,
+                    reachability: .probing
+                )
+            }
+        }
+
+        let coordinator = HostProbeCoordinator(api: api, keychain: keychain, timeoutSeconds: 2.0)
+        let outcomes = await coordinator.probeAll(hosts: hostsSnapshot)
+
+        for (hostId, outcome) in outcomes {
+            // Discard stale probe results if the host was deleted or re-paired while the probe was in flight.
+            guard let currentHost = hostStore.host(by: hostId),
+                  currentHost.credentialRevision == outcome.capturedCredentialRevision else {
+                continue
+            }
+
+            hostProbesById[hostId] = outcome.state
+
+            if outcome.shouldMarkRevoked {
+                // Only revoke that specific host if its credentialRevision still matches;
+                // never disturb the active host if this was a background probe of another host.
+                if hostId == activeHostId {
+                    handleScopedRevocation(
+                        hostId: hostId,
+                        expectedCredentialRevision: outcome.capturedCredentialRevision,
+                        message: outcome.state.errorMessage ?? t("该设备已被吊销，请重新配对。", "Device token revoked.")
+                    )
+                } else {
+                    _ = hostStore.revokeHost(
+                        id: hostId,
+                        expectedCredentialRevision: outcome.capturedCredentialRevision,
+                        keychain: keychain
+                    )
+                    syncHostRegistrySnapshot()
+                }
+                continue
+            }
+
+            if outcome.state.reachability == .online {
+                _ = hostStore.mutateHost(id: hostId) { host in
+                    if outcome.state.hasFreshCapabilities {
+                        // Overwrite (including nil) so a downgraded Core never keeps stale multiHost=true.
+                        host.capabilitiesCache = outcome.state.discoveredCapabilities
+                    } else if let caps = outcome.state.discoveredCapabilities {
+                        host.capabilitiesCache = caps
+                    }
+                    if let discoveredId = outcome.state.discoveredHostId, !discoveredId.isEmpty,
+                       (host.hostId == nil || host.hostId?.isEmpty == true) {
+                        host.hostId = discoveredId
+                    }
+                    if let summaryName = outcome.state.summary?.hostName, !summaryName.isEmpty {
+                        host.hostName = summaryName
+                    }
+                    if host.status != .revoked {
+                        host.status = .active
+                    }
+                }
+                if hostId == activeHostId && outcome.state.hasFreshCapabilities {
+                    healthCapabilities = outcome.state.discoveredCapabilities
+                }
+                syncHostRegistrySnapshot()
+            }
+        }
+    }
+
+    public func renameHostAlias(hostId: UUID, alias: String?) {
+        _ = hostStore.renameAlias(id: hostId, alias: alias)
+        syncHostRegistrySnapshot()
+    }
+
+    /// Best-effort unbinds a target host (`DELETE /api/v1/auth/devices/me`, 2s timeout) before removing it locally.
+    /// If the remote host is offline or times out and `forceLocalOnFailure == false`, returns `.remoteUnbindFailed`
+    /// so UI can prompt secondary confirmation and remind the user to revoke the device on that Mac.
+    public func unbindHost(id targetHostId: UUID, forceLocalOnFailure: Bool = false) async -> HostUnbindOutcome {
+        guard let target = hostStore.host(by: targetHostId) else {
+            return .removed
+        }
+        let capturedRevision = target.credentialRevision
+
+        if target.status != .revoked,
+           let endpoint = try? EndpointValidator.validateStoredEndpoint(target.endpoint),
+           let creds = try? keychain.loadCredentials(account: target.keychainAccount),
+           (try? HostTrustAnchor.verifyTokenBinding(host: target, credentials: creds, targetEndpoint: endpoint)) != nil {
+            do {
+                try await api.unpairCurrentDevice(endpoint: endpoint, token: creds.token, timeoutSeconds: 2.0)
+            } catch let apiErr as ArmilAPIError where apiErr.isConfirmedTokenInvalidation {
+                // Already revoked on Mac — safe to remove locally without extra warning.
+            } catch {
+                if !forceLocalOnFailure {
+                    return .remoteUnbindFailed(reason: error.localizedDescription)
+                }
+            }
+        }
+
+        let wasActive = (activeHostId == targetHostId)
+        let (removed, nextActive) = hostStore.removeHost(
+            id: targetHostId,
+            expectedCredentialRevision: capturedRevision,
+            keychain: keychain
+        )
+        guard removed != nil else {
+            if hostStore.host(by: targetHostId) != nil {
+                return .remoteUnbindFailed(
+                    reason: t("该主机已重新配对，已取消旧解绑操作。", "Host was re-paired; cancelled stale unbind.")
+                )
+            }
+            return .removed
+        }
+
+        clearBucketedCaches(forHostKey: target.bucketKey)
+        await sseClient.resetLastEventId(hostKey: target.bucketKey)
+        hostProbesById.removeValue(forKey: targetHostId)
+        syncHostRegistrySnapshot()
+
+        if wasActive {
+            if let nextActive {
+                await switchHost(to: nextActive.id, force: true)
+            } else {
+                // Last host removed -> return cleanly to first-run pairing onboarding
+                resetInMemoryActiveHostRuntime(cancelConnections: true)
+                credentials = nil
+                validatedEndpoint = nil
+                whoAmI = nil
+                healthCapabilities = nil
+                activeHostRevokedMessage = nil
+                activeHostIdentityMismatch = nil
+                snapshot = CockpitSnapshot()
+                draftWorkItemIds = []
+                showHostSwitcherSheet = false
+                showHostStatusSheet = false
+                showSessionsDrawer = false
+                showNewTaskSheet = false
+                rootRoute = .pairing(revocationBanner: nil)
+            }
+        }
+        return .removed
+    }
+
+    public func confirmReplaceMismatchedActiveHost() async {
+        guard let mismatch = activeHostIdentityMismatch else { return }
+        activeHostIdentityMismatch = nil
+        clearBucketedCaches(forHostKey: mismatch.host.bucketKey)
+        await sseClient.resetLastEventId(hostKey: mismatch.host.bucketKey)
+        _ = hostStore.mutateHost(id: mismatch.host.id) { host in
+            host.hostId = mismatch.reportedHostId
+        }
+        syncHostRegistrySnapshot()
+        await switchHost(to: mismatch.host.id, force: true)
+    }
+
+    public func stagedAttachments(for workItemId: String) -> [AttachmentUploadResponse] {
+        guard let hostKey = activeHostBucketKey else { return [] }
+        return pendingAttachmentStore.stagedAttachments(for: workItemId, hostKey: hostKey)
+    }
+
+    public func setStagedAttachments(_ items: [AttachmentUploadResponse], for workItemId: String) {
+        guard let hostKey = activeHostBucketKey else { return }
+        pendingAttachmentStore.setStagedAttachments(items, for: workItemId, hostKey: hostKey)
     }
 
     // MARK: - SSE & Foreground Resilience (M-IOS-02 & M-IOS-06)
@@ -996,6 +1961,13 @@ public final class AppState {
               let stored = credentials else {
             return false
         }
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
+        let targetAccount = activeHostKeychainAccount
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return false
+        }
         isValidatingCachedSession = true
         defer {
             if authGeneration == authGen {
@@ -1010,7 +1982,7 @@ public final class AppState {
         var validHealth: HealthCheckResult?
         var validIdentity: WhoAmIResponse?
         var failedError: Error?
-        var revokedMessage: String?
+        var revokedError: ArmilAPIError?
 
         await withTaskGroup(of: RevalOutcome.self) { group in
             group.addTask {
@@ -1033,8 +2005,8 @@ public final class AppState {
                         validIdentity = identity
                     case .failure(let err):
                         group.cancelAll()
-                        if let apiErr = err as? ArmilAPIError, apiErr.isRevokedOrUnauthorized {
-                            revokedMessage = apiErr.localizedDescription
+                        if let apiErr = err as? ArmilAPIError, apiErr.isConfirmedTokenInvalidation {
+                            revokedError = apiErr
                         } else {
                             failedError = err
                         }
@@ -1061,8 +2033,8 @@ public final class AppState {
         }
 
         guard authGeneration == authGen else { return false }
-        if let revokedMessage {
-            handleRevocation(message: revokedMessage)
+        if let revokedError {
+            handleScopedAuthError(revokedError, hostId: capturedHostId, credentialRevision: capturedRevision)
             return false
         }
         guard let health = validHealth, let identity = validIdentity else {
@@ -1071,6 +2043,31 @@ public final class AppState {
                 lastConnectionError = failedError.localizedDescription
                 offlineBannerMessage = failedError.localizedDescription
             }
+            return false
+        }
+
+        if let hId = health.response.hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hId.isEmpty {
+            guard backfillActiveHostMetadata(
+                hostId: capturedHostId,
+                reportedCoreHostId: hId,
+                hostName: nil,
+                deviceId: nil,
+                actor: nil,
+                capabilities: health.response.capabilities,
+                hasFreshCapabilities: true
+            ) else {
+                return false
+            }
+        }
+        guard backfillActiveHostMetadata(
+            hostId: capturedHostId,
+            reportedCoreHostId: identity.hostId,
+            hostName: identity.hostName,
+            deviceId: identity.deviceId,
+            actor: identity.actor,
+            capabilities: health.response.capabilities,
+            hasFreshCapabilities: true
+        ) else {
             return false
         }
 
@@ -1086,7 +2083,7 @@ public final class AppState {
         )
         if updated != stored {
             credentials = updated
-            try? keychain.saveCredentials(updated)
+            try? keychain.saveCredentials(updated, account: targetAccount)
         }
         hasValidatedCurrentSession = true
         isReadOnlyCacheMode = false
@@ -1094,8 +2091,16 @@ public final class AppState {
     }
 
     public func startSSE() {
-        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
+        guard let endpoint = validatedEndpoint, let stored = credentials else { return }
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return
+        }
+        let token = stored.token
         let streamAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
+        let sseHostKey = activeSSEHostKey
         sseTask?.cancel()
         sseTask = Task { [weak self] in
             guard let self else { return }
@@ -1103,6 +2108,7 @@ public final class AppState {
                 endpoint: endpoint,
                 token: token,
                 path: "/api/v1/events",
+                hostKey: sseHostKey,
                 trackLastEventId: true
             )
             for await message in stream {
@@ -1160,7 +2166,11 @@ public final class AppState {
                     }
                 case .revoked(let msg):
                     guard self.authGeneration == streamAuthGen else { return }
-                    self.handleRevocation(message: msg)
+                    self.handleScopedRevocation(
+                        hostId: capturedHostId,
+                        expectedCredentialRevision: capturedRevision,
+                        message: msg
+                    )
                     return
                 case .disconnected(let reason):
                     guard self.authGeneration == streamAuthGen else { return }
@@ -1201,12 +2211,20 @@ public final class AppState {
     /// Strictly validates target identity & stream revision, guards against pre-GET/pre-mutation buffered snapshots,
     /// merges turn history instead of truncating, and NEVER shares `Last-Event-ID` with `/api/v1/events`.
     public func startSessionStream(workItemId: String) {
-        guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
+        guard let endpoint = validatedEndpoint, let stored = credentials else { return }
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return
+        }
+        let token = stored.token
         if activeStreamWorkItemId == workItemId, sessionStreamTask != nil { return }
         stopSessionStream()
         activeStreamWorkItemId = workItemId
         sessionStreamRevision[workItemId] = nil
         let streamAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
+        let sseHostKey = activeSSEHostKey
         let encodedId = workItemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? workItemId
         let path = "/api/v1/cockpit/sessions/\(encodedId)/stream"
 
@@ -1218,6 +2236,7 @@ public final class AppState {
                 endpoint: endpoint,
                 token: token,
                 path: path,
+                hostKey: sseHostKey,
                 trackLastEventId: false
             )
             for await message in stream {
@@ -1278,7 +2297,11 @@ public final class AppState {
                     }
                 case .revoked(let msg):
                     guard self.authGeneration == streamAuthGen else { return }
-                    self.handleRevocation(message: msg)
+                    self.handleScopedRevocation(
+                        hostId: capturedHostId,
+                        expectedCredentialRevision: capturedRevision,
+                        message: msg
+                    )
                     return
                 case .disconnected:
                     // Global `/api/v1/events` tracks host connectivity; keep per-session disconnects silent.
@@ -1333,6 +2356,9 @@ public final class AppState {
                 if let openChatId = selectedChatWorkItemId {
                     startSessionStream(workItemId: openChatId)
                 }
+                if savedHosts.count > 1 {
+                    await probeAllSavedHosts()
+                }
             }
         case .pairing:
             break
@@ -1372,12 +2398,14 @@ public final class AppState {
             return
         }
 
+        let targetBucketKey = activeHostBucketKey
+        let targetSSEHostKey = activeSSEHostKey
         latencyMs = elapsedMs
         lastCockpitRefreshAt = Date()
         lastCommittedCockpitRequestOrder = max(lastCommittedCockpitRequestOrder, requestOrder)
         if let seq = fresh.latestEventSeq {
             lastCommittedCockpitSeq = max(lastCommittedCockpitSeq ?? seq, seq)
-            await sseClient.seedLastEventId(String(seq), for: "/api/v1/events")
+            await sseClient.seedLastEventId(String(seq), for: "/api/v1/events", hostKey: targetSSEHostKey)
             guard authGeneration == startAuthGen else { return }
             // Re-check monotonicity across the await suspension point.
             if let committedAfterAwait = lastCommittedCockpitSeq, seq < committedAfterAwait {
@@ -1400,7 +2428,7 @@ public final class AppState {
             }
             confirmedWorkItemIds.insert(incoming.workItemId)
             let richer = previousById[incoming.workItemId]
-                ?? sessionDetailCache.memorySession(for: incoming.workItemId)
+                ?? sessionDetailCache.memorySession(for: incoming.workItemId, hostKey: targetBucketKey)
             return approvalGuard.sanitizing(
                 SessionTurnMerger.mergeSummary(incoming, preservingRicher: richer)
             )
@@ -1413,10 +2441,11 @@ public final class AppState {
             agents: fresh.agents,
             engines: fresh.engines,
             sessions: mergedSessions,
-            latestEventSeq: fresh.latestEventSeq ?? snapshot.latestEventSeq
+            latestEventSeq: fresh.latestEventSeq ?? snapshot.latestEventSeq,
+            actorLabels: fresh.actorLabels.isEmpty ? snapshot.actorLabels : fresh.actorLabels
         )
         snapshot = mergedSnapshot
-        snapshotCache.save(mergedSnapshot)
+        snapshotCache.save(mergedSnapshot, hostKey: targetBucketKey)
         if hasValidatedCurrentSession && unconfirmedApprovalWorkItemIds.isEmpty {
             isOffline = false
             isReadOnlyCacheMode = false
@@ -1435,6 +2464,8 @@ public final class AppState {
             return
         }
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         let fetchToken = UUID()
         let reqOrder = nextCockpitRequestOrder()
         cockpitFetchToken = fetchToken
@@ -1469,7 +2500,7 @@ public final class AppState {
             )
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen, cockpitFetchToken == fetchToken else { return }
-            handleAPIError(error)
+            handleAPIError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
         } catch {
             guard authGeneration == startAuthGen, cockpitFetchToken == fetchToken else { return }
             isOffline = true
@@ -1531,6 +2562,8 @@ public final class AppState {
         }
 
         let startAuthGen = initialAuthGen
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         let startGen = sessionMutationGen[workItemId] ?? 0
         let startEpoch = sessionAuthoritativeEpoch[workItemId] ?? 0
         let fetchToken = UUID()
@@ -1581,10 +2614,10 @@ public final class AppState {
                       self.inFlightSessionTaskTokens[workItemId] == fetchToken else {
                     return .supersededOrStale
                 }
-                if error.isRevokedOrUnauthorized {
-                    self.handleRevocation(message: error.localizedDescription)
+                if error.isConfirmedTokenInvalidation {
+                    self.handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
                 } else if !silent {
-                    self.handleAPIError(error)
+                    self.handleAPIError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
                 }
                 return .failed
             } catch {
@@ -1618,6 +2651,8 @@ public final class AppState {
         guard let endpoint = validatedEndpoint, let token = credentials?.token else { return }
         guard !isLoadingSlashCatalog else { return }
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         isLoadingSlashCatalog = true
         defer { isLoadingSlashCatalog = false }
         do {
@@ -1627,8 +2662,8 @@ public final class AppState {
             slashCatalogError = nil
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             } else {
                 slashCatalogError = error.localizedDescription
             }
@@ -1824,10 +2859,11 @@ public final class AppState {
         let projectName = snapshot.projects.first(where: { $0.id == rawIncoming.projectId })?.name ?? rawIncoming.projectName
         let withProject = projectName == rawIncoming.projectName ? rawIncoming : rawIncoming.updating(projectName: projectName)
 
+        let targetBucketKey = activeHostBucketKey
         let merged: CockpitSession
         if mergeHistory {
             let existingMem = cachedSessionsById[withProject.workItemId]
-            let existingCache = sessionDetailCache.memorySession(for: withProject.workItemId)
+            let existingCache = sessionDetailCache.memorySession(for: withProject.workItemId, hostKey: targetBucketKey)
             let mergedWithCache = SessionTurnMerger.mergeSummary(withProject, preservingRicher: existingCache)
             merged = SessionTurnMerger.mergeSummary(mergedWithCache, preservingRicher: existingMem)
         } else {
@@ -1842,11 +2878,11 @@ public final class AppState {
             sessions.insert(normalized, at: 0)
         }
         if persistDetail {
-            sessionDetailCache.save(normalized)
+            sessionDetailCache.save(normalized, hostKey: targetBucketKey)
             ArmilMarkdownParser.prewarm(turns: normalized.turns)
         }
         snapshot = snapshot.replacingSessions(sessions)
-        snapshotCache.save(snapshot)
+        snapshotCache.save(snapshot, hostKey: targetBucketKey)
         clampQueueIndex()
         syncLocalAlertsAndBadge()
     }
@@ -1855,77 +2891,126 @@ public final class AppState {
         commitSessionUpdate(updated, mergeHistory: persistDetail, persistDetail: persistDetail)
     }
 
-    // MARK: - Revocation & Error Handling (SPEC §1.3)
+    // MARK: - Revocation & Error Handling (SPEC §1.3 & MH-IOS-03)
+
+    /// Strict scoped `401` guard (`MH-IOS-03`):
+    /// Only revokes `hostId` when Core returns `401` with `DEVICE_TOKEN_REVOKED` or `INVALID_TOKEN`
+    /// AND `credentialRevision` matches the host's current revision.
+    public func handleScopedAuthError(
+        _ error: ArmilAPIError,
+        hostId: UUID?,
+        credentialRevision: Int
+    ) {
+        guard error.isConfirmedTokenInvalidation else {
+            // Proxy 401 or non-revocation auth error MUST NEVER clear saved host tokens.
+            isOffline = true
+            lastConnectionError = error.localizedDescription
+            offlineBannerMessage = error.localizedDescription
+            return
+        }
+        handleScopedRevocation(
+            hostId: hostId,
+            expectedCredentialRevision: credentialRevision,
+            message: error.localizedDescription
+        )
+    }
+
+    public func handleScopedRevocation(
+        hostId: UUID?,
+        expectedCredentialRevision: Int,
+        message: String
+    ) {
+        let targetHost: SavedHost
+        if let hostId {
+            guard let found = hostStore.host(by: hostId) else {
+                // Late 401 for an already-unbound/deleted host MUST be ignored so it never revokes the next active host!
+                return
+            }
+            targetHost = found
+        } else {
+            // Legacy single-host fallback ONLY when no SavedHost exists yet.
+            guard hostStore.hosts.isEmpty else { return }
+            handleRevocation(message: message)
+            return
+        }
+
+        // Reject stale 401 from a superseded token revision!
+        guard targetHost.credentialRevision == expectedCredentialRevision else {
+            return
+        }
+
+        // Clear ONLY this host's Keychain item and mark ONLY this host `.revoked`.
+        _ = hostStore.revokeHost(
+            id: targetHost.id,
+            expectedCredentialRevision: expectedCredentialRevision,
+            keychain: keychain
+        )
+        syncHostRegistrySnapshot()
+        hostProbesById[targetHost.id] = HostLiveProbeState(
+            hostLocalId: targetHost.id,
+            reachability: .revoked,
+            errorMessage: message
+        )
+
+        // If a non-active host was revoked, NEVER disturb the active cockpit!
+        guard targetHost.id == activeHostId else { return }
+
+        // Active host revoked: stop SSE/in-flight tasks, wipe active host view & its bucketed caches,
+        // and display the local recovery view inside `.cockpit` (never dump to first-run onboarding while hosts exist).
+        resetInMemoryActiveHostRuntime(cancelConnections: true)
+        clearBucketedCaches(forHostKey: targetHost.bucketKey)
+        Task { await sseClient.resetLastEventId(hostKey: targetHost.bucketKey) }
+        credentials = nil
+        whoAmI = nil
+        snapshot = CockpitSnapshot()
+        draftWorkItemIds = []
+        activeHostRevokedMessage = message.isEmpty
+            ? t("该设备在「\(targetHost.displayName)」上已被吊销，请重新配对或切换主机。", "This device was revoked on \(targetHost.displayName). Pair again or switch hosts.")
+            : message
+        showSessionsDrawer = false
+        showNewTaskSheet = false
+        showHostStatusSheet = false
+        rootRoute = .cockpit
+    }
 
     public func handleRevocation(message: String) {
-        authGeneration &+= 1
-        stopSSE()
-        resyncDebounceTask?.cancel()
-        resyncDebounceTask = nil
-        deferredAuxiliaryTask?.cancel()
-        deferredAuxiliaryTask = nil
-        pathReconnectDebounceTask?.cancel()
-        pathReconnectDebounceTask = nil
-        cockpitFetchToken = nil
-        lastCommittedCockpitSeq = nil
-        lastCommittedCockpitRequestOrder = 0
-        isRefreshingCockpit = false
-        needsAnotherCockpitRefresh = false
-        isValidatingCachedSession = false
-        hasValidatedCurrentSession = false
-        sessionStreamRevision.removeAll()
-        sessionAuthoritativeEpoch.removeAll()
-        dirtyAuthoritativeResyncWorkItemIds.removeAll()
-        unconfirmedApprovalWorkItemIds.removeAll()
-        try? keychain.clearCredentials()
+        if let active = activeHost {
+            handleScopedRevocation(
+                hostId: active.id,
+                expectedCredentialRevision: active.credentialRevision,
+                message: message
+            )
+            return
+        }
+        resetInMemoryActiveHostRuntime(cancelConnections: true)
+        try? keychain.clearCredentials(account: KeychainStore.legacyPrimaryAccount)
         snapshot = CockpitSnapshot()
-        snapshotCache.clear()
-        sessionDetailCache.clearAll()
-        for task in inFlightSessionTasks.values { task.cancel() }
-        inFlightSessionTasks.removeAll()
-        inFlightSessionTaskTokens.removeAll()
-        lastFullFetchAt.removeAll()
-        approvalGuard.clearAll()
-        sessionMutationGen.removeAll()
-        delegationMutationGen.removeAll()
-        lastCockpitRefreshAt = nil
-        lastAuxiliaryRefreshAt = nil
+        clearBucketedCaches(forHostKey: nil)
         Task { await sseClient.resetLastEventId() }
-        loadingSessionIds.removeAll()
-        hydratedSessionIds.removeAll()
-        draftStore.clearAll()
         draftWorkItemIds = []
-        chatDraftPrefill = ""
-        attachmentCache.removeAll()
-        attachmentCacheOrder.removeAll()
-        notificationManager.resetTracking()
         credentials = nil
         validatedEndpoint = nil
         whoAmI = nil
         healthCapabilities = nil
-        engineFullViews = []
-        collaborationPresets = []
-        inspectedDelegation = nil
-        delegationDetailsById = [:]
-        collaborationRoutesByStageId = [:]
-        busyDelegationIds = []
-        selectedChatWorkItemId = nil
-        selectedDiffWorkItemId = nil
+        activeHostRevokedMessage = nil
+        activeHostIdentityMismatch = nil
         showSessionsDrawer = false
         showNewTaskSheet = false
         showHostStatusSheet = false
-        isOffline = false
-        isReadOnlyCacheMode = false
-        offlineBannerMessage = nil
-        lastConnectionError = nil
-        diagnosticReport = nil
-        conflictBannerMessage = nil
         rootRoute = .pairing(revocationBanner: message)
     }
 
-    public func handleAPIError(_ error: ArmilAPIError) {
-        if error.isRevokedOrUnauthorized {
-            handleRevocation(message: error.localizedDescription)
+    public func handleAPIError(
+        _ error: ArmilAPIError,
+        hostId: UUID? = nil,
+        credentialRevision: Int? = nil
+    ) {
+        if error.isConfirmedTokenInvalidation {
+            handleScopedAuthError(
+                error,
+                hostId: hostId ?? activeHost?.id,
+                credentialRevision: credentialRevision ?? activeHostCredentialRevision
+            )
             return
         }
         if error.isConflict {
@@ -1952,26 +3037,90 @@ public final class AppState {
         Task { await refreshCockpitSnapshot() }
     }
 
-    // MARK: - Deep Link Routing (`armil://`, M-IOS-07)
+    // MARK: - Deep Link Routing (`armil://`, M-IOS-07 & MH-IOS-04)
 
     public func handleDeepLink(_ url: URL) {
         guard let link = DeepLinkRouter.parse(url) else { return }
         pendingDeepLink = link
+        if rootRoute == .coldLaunch, case .offline = coldLaunchState {
+            let resolution = DeepLinkHostResolutionPolicy.resolve(
+                link: link,
+                savedHosts: savedHosts,
+                activeHostId: activeHostId
+            )
+            switch resolution {
+            case .switchToHost(let targetHost, _):
+                Task { @MainActor in
+                    await self.switchHost(to: targetHost.id)
+                    self.consumePendingDeepLinkIfReady()
+                }
+                return
+            case .unknownHost:
+                pendingDeepLink = nil
+                transientStatusNotice = t(
+                    "未找到对应 Mac，请先绑定该电脑。",
+                    "Matching Mac not found. Please pair that Mac first."
+                )
+                return
+            default:
+                break
+            }
+        }
         consumePendingDeepLinkIfReady()
     }
 
     public func consumePendingDeepLinkIfReady() {
         guard rootRoute == .cockpit, let link = pendingDeepLink else { return }
-        pendingDeepLink = nil
 
-        if link.prefersQueueLanding,
-           let queueIdx = actionableQueue.firstIndex(where: { $0.workItemId == link.workItemId }) {
+        let resolution = DeepLinkHostResolutionPolicy.resolve(
+            link: link,
+            savedHosts: savedHosts,
+            activeHostId: activeHostId
+        )
+
+        switch resolution {
+        case .unknownHost:
+            // Explicit `host` parameter not found locally -> warn user and NEVER silently open current host!
+            pendingDeepLink = nil
+            transientStatusNotice = t(
+                "未找到对应 Mac，请先绑定该电脑。",
+                "Matching Mac not found. Please pair that Mac first."
+            )
+
+        case .switchToHost(let targetHost, let targetLink):
+            // Consume after unified host switch finishes (re-store pending link for post-switch landing).
+            pendingDeepLink = targetLink
+            Task { @MainActor in
+                await self.switchHost(to: targetHost.id)
+                self.consumePendingDeepLinkIfReady()
+            }
+
+        case .targetHostRevoked(let revokedHost, _):
+            pendingDeepLink = nil
+            activeHostRevokedMessage = t(
+                "「\(revokedHost.displayName)」授权已失效，请重新配对后再打开通知对应会话。",
+                "Authorization on \(revokedHost.displayName) was revoked. Pair again to open that session."
+            )
             selectedChatWorkItemId = nil
             selectedDiffWorkItemId = nil
-            activeQueueIndex = queueIdx
-            prefetchSessionIfNeeded(workItemId: link.workItemId)
-        } else {
-            openChat(workItemId: link.workItemId)
+
+        case .useActiveHost(let targetLink):
+            pendingDeepLink = nil
+            if targetLink.isHostOnly {
+                selectedChatWorkItemId = nil
+                selectedDiffWorkItemId = nil
+                return
+            }
+            if targetLink.prefersQueueLanding,
+               let queueIdx = actionableQueue.firstIndex(where: { $0.workItemId == targetLink.workItemId }) {
+                selectedChatWorkItemId = nil
+                selectedDiffWorkItemId = nil
+                activeQueueIndex = queueIdx
+                prefetchSessionIfNeeded(workItemId: targetLink.workItemId)
+            } else {
+                // Opens chat immediately and fetches `GET /api/v1/cockpit/sessions/<id>` if not in homepage snapshot.
+                openChat(workItemId: targetLink.workItemId)
+            }
         }
     }
 
@@ -2089,6 +3238,8 @@ public final class AppState {
                 limitReached: currentCollab.limitReached,
                 blockedReason: currentCollab.blockedReason,
                 blockedDetail: currentCollab.blockedDetail,
+                blockedDelegationIds: currentCollab.blockedDelegationIds,
+                consecutiveFailures: currentCollab.consecutiveFailures,
                 chainDelegationsUsed: currentCollab.chainDelegationsUsed,
                 delegations: currentCollab.delegations,
                 pendingApprovals: mergedApprovals
@@ -2136,6 +3287,8 @@ public final class AppState {
                 limitReached: currentCollab.limitReached,
                 blockedReason: currentCollab.blockedReason,
                 blockedDetail: currentCollab.blockedDetail,
+                blockedDelegationIds: currentCollab.blockedDelegationIds,
+                consecutiveFailures: currentCollab.consecutiveFailures,
                 chainDelegationsUsed: currentCollab.chainDelegationsUsed,
                 delegations: nextDelegations,
                 pendingApprovals: nextApprovals
@@ -2177,6 +3330,8 @@ public final class AppState {
         }
 
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         busyWorkItemIds.insert(session.workItemId)
         defer { busyWorkItemIds.remove(session.workItemId) }
 
@@ -2215,8 +3370,8 @@ public final class AppState {
             restartSessionStreamIfViewing(workItemId: session.workItemId)
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             } else if error.isOfflineOrUnreachable {
                 await handleUncertainNetworkDrop(error.localizedDescription)
             } else if ApprovalResolutionGuard.isAlreadyResolvedConflict(error) {
@@ -2575,12 +3730,39 @@ public final class AppState {
         return succeeded && authGeneration == startAuthGen
     }
 
-    public func uploadAttachment(fileName: String, data: Data, mimeType: String? = nil) async -> AttachmentUploadResponse? {
-        guard let endpoint = validatedEndpoint, let token = credentials?.token, !isMutatingDisabled else { return nil }
+    public func uploadAttachment(
+        fileName: String,
+        data: Data,
+        mimeType: String? = nil,
+        expectedHostId: UUID? = nil,
+        expectedSwitchGeneration: UInt64? = nil,
+        expectedAuthGeneration: UInt64? = nil
+    ) async -> AttachmentUploadResponse? {
+        if let expectedHostId, activeHostId != expectedHostId {
+            return nil
+        }
+        if let expectedSwitchGeneration, hostSwitchGeneration != expectedSwitchGeneration {
+            return nil
+        }
+        if let expectedAuthGeneration, authGeneration != expectedAuthGeneration {
+            return nil
+        }
+        guard let endpoint = validatedEndpoint, let stored = credentials, !isMutatingDisabled else { return nil }
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return nil
+        }
         let startAuthGen = authGeneration
+        let startSwitchGen = hostSwitchGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         do {
-            let uploaded = try await api.uploadAttachment(endpoint: endpoint, token: token, fileName: fileName, data: data)
-            guard authGeneration == startAuthGen else { return nil }
+            let uploaded = try await api.uploadAttachment(endpoint: endpoint, token: stored.token, fileName: fileName, data: data)
+            guard authGeneration == startAuthGen,
+                  hostSwitchGeneration == startSwitchGen,
+                  activeHost?.id == capturedHostId else {
+                return nil
+            }
             cacheAttachment(
                 id: uploaded.id,
                 attachment: DownloadedAttachment(
@@ -2591,11 +3773,17 @@ public final class AppState {
             )
             return uploaded
         } catch let error as ArmilAPIError {
-            guard authGeneration == startAuthGen else { return nil }
-            handleAPIError(error)
+            guard authGeneration == startAuthGen,
+                  hostSwitchGeneration == startSwitchGen else {
+                return nil
+            }
+            handleAPIError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             return nil
         } catch {
-            guard authGeneration == startAuthGen else { return nil }
+            guard authGeneration == startAuthGen,
+                  hostSwitchGeneration == startSwitchGen else {
+                return nil
+            }
             transientStatusNotice = error.localizedDescription
             return nil
         }
@@ -2611,6 +3799,8 @@ public final class AppState {
         }
         guard let endpoint = validatedEndpoint, let token = credentials?.token else { return nil }
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         do {
             let downloaded = try await api.downloadAttachment(endpoint: endpoint, token: token, attachmentId: attachmentId)
             guard authGeneration == startAuthGen else { return nil }
@@ -2618,8 +3808,8 @@ public final class AppState {
             return downloaded
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return nil }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             }
             return nil
         } catch {
@@ -2637,10 +3827,10 @@ public final class AppState {
         }
     }
 
-    // MARK: - Per-Session Drafts & Quick Replies
+    // MARK: - Per-Session Drafts & Quick Replies (Host-Bucketed)
 
     public func draftText(for workItemId: String) -> String {
-        draftStore.draft(for: workItemId)
+        draftStore.draft(for: workItemId, hostKey: activeHostBucketKey)
     }
 
     public func hasDraft(for workItemId: String) -> Bool {
@@ -2654,7 +3844,7 @@ public final class AppState {
         guard credentials != nil, rootRoute == .cockpit else {
             return
         }
-        draftStore.saveDraft(text, for: workItemId)
+        draftStore.saveDraft(text, for: workItemId, hostKey: activeHostBucketKey)
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if draftWorkItemIds.contains(workItemId) {
                 draftWorkItemIds.remove(workItemId)
@@ -2673,7 +3863,7 @@ public final class AppState {
         guard credentials != nil, rootRoute == .cockpit else {
             return
         }
-        draftStore.clearDraft(for: workItemId)
+        draftStore.clearDraft(for: workItemId, hostKey: activeHostBucketKey)
         if draftWorkItemIds.contains(workItemId) {
             draftWorkItemIds.remove(workItemId)
         }
@@ -2716,7 +3906,10 @@ public final class AppState {
             actionableQueue: actionableQueue,
             activeChatWorkItemId: selectedChatWorkItemId,
             redacted: pushRelaySettings?.redacted ?? true,
-            language: language
+            language: language,
+            hostId: activeHost?.hostId ?? whoAmI?.hostId,
+            hostDisplayName: activeHostDisplayName,
+            includeHostName: supportsMultiHost && (pushRelaySettings?.includeHostName == true)
         )
     }
 
@@ -3196,6 +4389,8 @@ public final class AppState {
             limitReached: incoming.limitReached,
             blockedReason: incoming.blockedReason,
             blockedDetail: incoming.blockedDetail,
+            blockedDelegationIds: incoming.blockedDelegationIds,
+            consecutiveFailures: incoming.consecutiveFailures,
             chainDelegationsUsed: incoming.chainDelegationsUsed,
             delegations: mergedDelegations,
             pendingApprovals: mergedApprovals,
@@ -3294,6 +4489,8 @@ public final class AppState {
             limitReached: currentCollab.limitReached,
             blockedReason: currentCollab.blockedReason,
             blockedDetail: currentCollab.blockedDetail,
+            blockedDelegationIds: currentCollab.blockedDelegationIds,
+            consecutiveFailures: currentCollab.consecutiveFailures,
             chainDelegationsUsed: currentCollab.chainDelegationsUsed,
             delegations: nextDelegations,
             pendingApprovals: nextApprovals,
@@ -3309,6 +4506,8 @@ public final class AppState {
     private func fetchDelegationDetailOutcome(delegationId: String) async -> DelegationDetailFetchOutcome {
         guard let endpoint = validatedEndpoint, let token = credentials?.token else { return .failed }
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         let startMutGen = delegationMutationGen[delegationId] ?? 0
         do {
             let detail = try await api.fetchDelegationDetail(endpoint: endpoint, token: token, delegationId: delegationId)
@@ -3322,8 +4521,8 @@ public final class AppState {
             return .updated(detail)
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return .ignoredStale }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             }
             return .failed
         } catch {
@@ -3345,6 +4544,8 @@ public final class AppState {
     public func refreshCollaborationRoutes(stageId: String) async -> [CollaborationRoute] {
         guard let endpoint = validatedEndpoint, let token = credentials?.token else { return [] }
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         do {
             let response = try await api.fetchCollaborationRoutes(endpoint: endpoint, token: token, stageId: stageId, projectId: nil)
             guard authGeneration == startAuthGen else { return [] }
@@ -3352,8 +4553,8 @@ public final class AppState {
             return response.routes
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return [] }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             }
             return collaborationRoutesByStageId[stageId] ?? []
         } catch {
@@ -3401,6 +4602,8 @@ public final class AppState {
         )
 
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         let startApprovalKey: ApprovalTombstoneKey? = (action == .approve || action == .deny)
             ? .delegationStart(
                 workItemId: session.workItemId,
@@ -3541,8 +4744,8 @@ public final class AppState {
             return true
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return false }
-            if error.isRevokedOrUnauthorized {
-                handleRevocation(message: error.localizedDescription)
+            if error.isConfirmedTokenInvalidation {
+                handleScopedAuthError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
                 return false
             }
             if error.isOfflineOrUnreachable {
@@ -3651,6 +4854,21 @@ public final class AppState {
         }
     }
 
+    private func collaborationDismissKey(for workItemId: String) -> String {
+        "\(activeHostBucketKey ?? "default")::\(workItemId)"
+    }
+
+    public func dismissedCollaborationFingerprints(for workItemId: String) -> Set<String> {
+        dismissedCollaborationFingerprintsByKey[collaborationDismissKey(for: workItemId)] ?? []
+    }
+
+    public func dismissCollaborationNoticeLocally(workItemId: String, fingerprint: String) {
+        let key = collaborationDismissKey(for: workItemId)
+        var set = dismissedCollaborationFingerprintsByKey[key] ?? []
+        set.insert(fingerprint)
+        dismissedCollaborationFingerprintsByKey[key] = set
+    }
+
     public func setCollaborationPaused(session: CockpitSession, paused: Bool) async {
         await performMutation({ endpoint, token in
             try await self.api.setCollaborationPaused(
@@ -3684,6 +4902,113 @@ public final class AppState {
             }
             _ = await self.refreshSingleSession(workItemId: session.workItemId)
         })
+    }
+
+    /// One-tap dismiss / close-out of abnormal collaboration termination states
+    /// (`POST /api/v1/stages/{stageId}/collaboration/dismiss`).
+    /// Strictly refuses `stop_unconfirmed` safety redlines, handles `409 Conflict` by refreshing state,
+    /// and gracefully falls back on legacy Cores (`404`/`405`) by hinting upgrade and opening the collaboration overview.
+    @discardableResult
+    public func dismissCollaboration(
+        session: CockpitSession,
+        kind: CollaborationDismissKind?,
+        delegationIds: [String],
+        reason: String? = nil,
+        resumeParent: Bool? = nil,
+        onFallbackOpenOverview: (() -> Void)? = nil
+    ) async -> Bool {
+        // Safety redline: NEVER call `/dismiss` when `stop_unconfirmed` is active.
+        if session.collaboration?.blockedReason == "stop_unconfirmed"
+            || session.collaboration?.delegations.contains(where: { $0.status.lowercased() == "stop_unconfirmed" && $0.task?.waived != true }) == true {
+            transientStatusNotice = t(
+                "存在停止未确认的子任务，请先确认停止后再继续。",
+                "A subtask stop is unconfirmed. Confirm stop before dismissing."
+            )
+            return false
+        }
+        guard !isMutatingDisabled else {
+            offlineBannerMessage = t("当前离线，重连后可继续操作。", "Offline — reconnect to send changes.")
+            return false
+        }
+        guard let endpoint = validatedEndpoint, let stored = credentials else {
+            if activeHost == nil {
+                rootRoute = .pairing(revocationBanner: nil)
+            }
+            return false
+        }
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return false
+        }
+        guard !busyWorkItemIds.contains(session.workItemId) else { return false }
+        busyWorkItemIds.insert(session.workItemId)
+        defer { busyWorkItemIds.remove(session.workItemId) }
+
+        let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
+        let effectiveResumeParent: Bool? = {
+            if let explicit = resumeParent {
+                if let kind {
+                    return explicit && CollaborationDismissRequest.shouldResumeParent(kind: kind, parentStatus: session.status)
+                }
+                return explicit && session.status != .running
+            }
+            if let kind {
+                return CollaborationDismissRequest.shouldResumeParent(kind: kind, parentStatus: session.status)
+            }
+            return nil
+        }()
+
+        let payload = CollaborationDismissRequest(
+            kind: kind,
+            delegationIds: delegationIds,
+            reason: reason,
+            resumeParent: effectiveResumeParent
+        )
+
+        do {
+            let response = try await api.dismissCollaboration(
+                endpoint: endpoint,
+                token: stored.token,
+                stageId: session.stageId,
+                request: payload
+            )
+            guard authGeneration == startAuthGen else { return false }
+            bumpMutationGeneration(for: session.workItemId)
+            if let collab = response.collaboration,
+               let latest = cachedSessionsById[session.workItemId] {
+                let mergedCollab = mergeControlCollaboration(existing: latest.collaboration, incoming: collab)
+                replaceSession(latest.updating(collaborationPatch: (true, mergedCollab)))
+            }
+            _ = await refreshSingleSession(workItemId: session.workItemId, silent: true, forceFresh: true)
+            return true
+        } catch let error as ArmilAPIError {
+            guard authGeneration == startAuthGen else { return false }
+            switch error {
+            case .httpError(let statusCode, _, _) where statusCode == 404 || statusCode == 405:
+                transientStatusNotice = t(
+                    "当前 Mac Core 版本暂不支持一键结案，请升级 Core 或在协作详情页中处理。",
+                    "This Mac Core version does not support one-tap dismiss. Upgrade Core or manage subtasks in the overview."
+                )
+                onFallbackOpenOverview?()
+                return false
+            case .conflict(let message, _):
+                transientStatusNotice = message.isEmpty
+                    ? t("当前存在待审批或安全红线，无法一键结案，已刷新最新状态。", "Cannot dismiss due to safety guard or pending approval. Refreshed state.")
+                    : message
+                _ = await refreshSingleSession(workItemId: session.workItemId, silent: true, forceFresh: true)
+                return false
+            default:
+                handleAPIError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
+                return false
+            }
+        } catch {
+            guard authGeneration == startAuthGen else { return false }
+            isOffline = true
+            offlineBannerMessage = t("Mac 离线 · 重连中", "Mac offline · Reconnecting")
+            return false
+        }
     }
 
     public func dispatchDelegation(session: CockpitSession, strategy: CollaborationStrategy?) async {
@@ -3783,11 +5108,14 @@ public final class AppState {
         await performMutation({ endpoint, token in
             try await self.api.createWorkItem(endpoint: endpoint, token: token, request: request)
         }, onSuccess: { session in
-            if let devAgent = request.agents["develop"], !request.model.isEmpty {
-                self.recordRecentModel(request.model, for: devAgent)
+            if let devAgent = request.agents["develop"], let model = request.model, !model.isEmpty {
+                self.recordRecentModel(model, for: devAgent)
             }
             self.replaceSession(session)
             self.selectedChatWorkItemId = session.workItemId
+            Task {
+                _ = await self.refreshSingleSession(workItemId: session.workItemId, silent: true, forceFresh: true)
+            }
         })
     }
 
@@ -3800,8 +5128,10 @@ public final class AppState {
     }
 
     public func updatePushRelay(_ patch: PushRelayPatchRequest) async {
+        // Legacy Core compatibility iron rule: NEVER send `includeHostName` when `capabilities.multiHost != true`.
+        let safePatch = patch.sanitized(supportsMultiHost: supportsMultiHost)
         await performMutation({ endpoint, token in
-            try await self.api.updatePushRelay(endpoint: endpoint, token: token, patch: patch)
+            try await self.api.updatePushRelay(endpoint: endpoint, token: token, patch: safePatch)
         }, onSuccess: { settings in
             self.pushRelaySettings = settings
         })
@@ -3816,13 +5146,17 @@ public final class AppState {
     }
 
     public func unpairThisDevice() async {
+        if let activeId = activeHost?.id {
+            _ = await unbindHost(id: activeId, forceLocalOnFailure: true)
+            return
+        }
         let endpoint = validatedEndpoint
         let token = credentials?.token
         // Immediately bump authGeneration, wipe local state/caches/keychain, and cancel in-flight tasks
         // before sending best-effort server revocation so no concurrent request can write back stale state.
         handleRevocation(message: t("当前设备已解绑。", "Device unpaired."))
         if let endpoint, let token {
-            try? await api.unpairCurrentDevice(endpoint: endpoint, token: token)
+            try? await api.unpairCurrentDevice(endpoint: endpoint, token: token, timeoutSeconds: 2.0)
         }
     }
 
@@ -3855,11 +5189,20 @@ public final class AppState {
             offlineBannerMessage = t("当前离线，重连后可继续操作。", "Offline — reconnect to send changes.")
             return nil
         }
-        guard let endpoint = validatedEndpoint, let token = credentials?.token else {
-            rootRoute = .pairing(revocationBanner: nil)
+        guard let endpoint = validatedEndpoint, let stored = credentials else {
+            if activeHost == nil {
+                rootRoute = .pairing(revocationBanner: nil)
+            }
             return nil
         }
+        if let host = activeHost,
+           (try? HostTrustAnchor.verifyTokenBinding(host: host, credentials: stored, targetEndpoint: endpoint)) == nil {
+            return nil
+        }
+        let token = stored.token
         let startAuthGen = authGeneration
+        let capturedHostId = activeHost?.id
+        let capturedRevision = activeHostCredentialRevision
         do {
             let value = try await request(endpoint, token)
             guard authGeneration == startAuthGen else { return nil }
@@ -3869,7 +5212,7 @@ public final class AppState {
             return value
         } catch let error as ArmilAPIError {
             guard authGeneration == startAuthGen else { return nil }
-            handleAPIError(error)
+            handleAPIError(error, hostId: capturedHostId, credentialRevision: capturedRevision)
             return nil
         } catch {
             guard authGeneration == startAuthGen else { return nil }
