@@ -18,7 +18,12 @@ public struct PushRelayPrivacySheet: View {
     @State private var copiedDeepLink = false
 
     private let suppressionOptions = [0, 30, 60, 180]
-    private let deepLinkTemplate = "armil://session/<workItemId>?event=approval"
+    private var deepLinkTemplate: String {
+        if appState.supportsMultiHost {
+            return "armil://session/<workItemId>?event=approval&host=<hostId>"
+        }
+        return "armil://session/<workItemId>?event=approval"
+    }
 
     public init() {}
 
@@ -88,6 +93,45 @@ public struct PushRelayPrivacySheet: View {
                                         ? appState.t("脱敏模式（默认）", "Redacted (Default)")
                                         : appState.t("完整预览", "Full Preview")
                                 )
+
+                                // Multi-Host Push Title Setting (`MH-IOS-04`):
+                                // Strictly shown ONLY when `capabilities.multiHost == true` (never sent to legacy Cores!).
+                                if appState.supportsMultiHost {
+                                    Rectangle()
+                                        .fill(ArmilColors.border)
+                                        .frame(height: 1)
+
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(appState.t("推送标题包含电脑名", "Include Mac Name in Push Title"))
+                                                .font(ArmilTypography.bodyMedium)
+                                                .foregroundStyle(ArmilColors.textPrimary)
+                                            Text(appState.t(
+                                                "多台 Mac 同时在线时区分通知来源（默认关闭）",
+                                                "Distinguish which Mac sent the notification (off by default)"
+                                            ))
+                                            .font(ArmilTypography.body)
+                                            .foregroundStyle(ArmilColors.textSecondary)
+                                        }
+                                        Spacer()
+                                        Toggle(
+                                            "",
+                                            isOn: Binding(
+                                                get: { settings.includeHostName },
+                                                set: { include in
+                                                    Task {
+                                                        await appState.updatePushRelay(
+                                                            PushRelayPatchRequest(includeHostName: include)
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        )
+                                        .labelsHidden()
+                                        .tint(ArmilColors.accent)
+                                        .disabled(appState.isMutatingDisabled)
+                                    }
+                                }
 
                                 // Desktop Active Suppression Selector
                                 VStack(alignment: .leading, spacing: 6) {
@@ -418,7 +462,10 @@ public struct PushRelayPrivacySheet: View {
                         let ok = await appState.notificationManager.postLocalTestNotification(
                             sampleWorkItemId: sampleId,
                             redacted: redacted,
-                            language: appState.language
+                            language: appState.language,
+                            hostId: appState.activeHost?.hostId ?? appState.whoAmI?.hostId,
+                            hostDisplayName: appState.activeHostDisplayName,
+                            includeHostName: appState.supportsMultiHost && (appState.pushRelaySettings?.includeHostName == true)
                         )
                         appState.transientStatusNotice = ok
                             ? appState.t("已排入本机测试提醒（1 秒后弹出，点击可测深链）。", "Local test alert scheduled (fires in 1s — tap it to verify deep link).")

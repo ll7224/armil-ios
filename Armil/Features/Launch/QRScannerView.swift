@@ -7,12 +7,16 @@ public struct QRScannerView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
+    public let rePairTargetHost: SavedHost?
+
     @State private var statusError: String?
     @State private var isPairing: Bool = false
     @State private var cameraAuthorized: Bool = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     @State private var cameraDenied: Bool = false
 
-    public init() {}
+    public init(rePairTargetHost: SavedHost? = nil) {
+        self.rePairTargetHost = rePairTargetHost
+    }
 
     public var body: some View {
         NavigationStack {
@@ -114,7 +118,11 @@ public struct QRScannerView: View {
         Task {
             defer { isPairing = false }
             do {
-                try await appState.completePairing(rawEndpoint: payload.endpoint, code: payload.code)
+                _ = try await appState.completePairing(
+                    rawEndpoint: payload.endpoint,
+                    code: payload.code,
+                    rePairTargetHostId: rePairTargetHost?.id
+                )
                 dismiss()
             } catch let error as ArmilAPIError {
                 statusError = ManualPairView.formatPairingError(error, endpoint: payload.endpoint)

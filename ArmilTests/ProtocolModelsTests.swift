@@ -1616,4 +1616,94 @@ final class ProtocolModelsTests: XCTestCase {
         XCTAssertEqual(v3PatchObj["maxRecoveries"] as? Int, 3)
         XCTAssertNil(v3PatchObj["reviewers"])
     }
+
+    func testCreateWorkItemRequestWireContractAndWorkItemDetail201Decoding() throws {
+        // 1. Wire JSON MUST send `title` + `goal` (NEVER `body`), and omit empty / "default" optional fields.
+        let reqWithDefaults = CreateWorkItemRequest(
+            projectId: "proj-armil",
+            workspaceMode: .local,
+            developAgentId: "local-codex",
+            model: "",
+            effort: "default",
+            serviceTier: "default",
+            permissionMode: .auto,
+            goalMode: nil,
+            body: "  \n排查新建会话报错\n顺便检查 201 响应解码  "
+        )
+        let defaultObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(reqWithDefaults)) as? [String: Any])
+        XCTAssertEqual(defaultObj["template"] as? String, "session")
+        XCTAssertEqual(defaultObj["projectId"] as? String, "proj-armil")
+        XCTAssertEqual(defaultObj["title"] as? String, "排查新建会话报错")
+        XCTAssertEqual(defaultObj["goal"] as? String, "排查新建会话报错\n顺便检查 201 响应解码")
+        XCTAssertNil(defaultObj["body"], "POST /api/v1/work-items must send title+goal, NOT body")
+        XCTAssertNil(defaultObj["model"], "Empty model must be omitted to satisfy Core NewWorkItemSchema min(1)")
+        XCTAssertNil(defaultObj["effort"], "Default effort should be omitted")
+        XCTAssertNil(defaultObj["serviceTier"], "Default serviceTier should be omitted")
+        XCTAssertEqual(defaultObj["agents"] as? [String: String], ["develop": "local-codex"])
+        XCTAssertEqual(defaultObj["workspaceMode"] as? String, "local")
+        XCTAssertEqual(defaultObj["permissionMode"] as? String, "auto")
+
+        // 2. Explicit model / effort / serviceTier / long single-line title truncation (<= 80 chars)
+        let longLine = String(repeating: "A", count: 120)
+        let reqExplicit = CreateWorkItemRequest(
+            projectId: "proj-armil",
+            workspaceMode: .worktree,
+            developAgentId: "local-claude",
+            model: "claude-sonnet-4-5",
+            effort: "high",
+            serviceTier: "fast",
+            permissionMode: .auto,
+            goalMode: GoalModeCreatePayload(enabled: true, objective: "Complete fix"),
+            body: longLine
+        )
+        let explicitObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(reqExplicit)) as? [String: Any])
+        XCTAssertEqual((explicitObj["title"] as? String)?.count, 80)
+        XCTAssertEqual(explicitObj["goal"] as? String, longLine)
+        XCTAssertEqual(explicitObj["model"] as? String, "claude-sonnet-4-5")
+        XCTAssertEqual(explicitObj["effort"] as? String, "high")
+        XCTAssertEqual(explicitObj["serviceTier"] as? String, "fast")
+
+        // 3. Decoding real Core 201 `WorkItemDetail` response MUST preserve stageId, requestedAgents, attempts, and running status
+        let real201JSON = """
+        {
+          "id": "31eff8e5-22a9-4945-b116-2a138f6f77c7",
+          "projectId": "proj-armil",
+          "template": "session",
+          "inputRevision": 1,
+          "controlVersion": 1,
+          "title": "帮我检查一下新建会话报错",
+          "goal": "帮我检查一下新建会话报错",
+          "status": "pending",
+          "requestedAgents": { "develop": "local-codex" },
+          "permissionMode": "auto",
+          "model": "gpt-5.4",
+          "effort": "medium",
+          "workspaceMode": "local",
+          "stages": [
+            {
+              "id": "abd97a51-1daa-413d-82e6-8983530463ea",
+              "workItemId": "31eff8e5-22a9-4945-b116-2a138f6f77c7",
+              "seq": 0,
+              "stageKey": "session",
+              "capability": "develop",
+              "status": "ready",
+              "attempts": 0,
+              "createdAt": "2026-12-18T14:02:40.361Z",
+              "updatedAt": "2026-12-18T14:02:40.361Z"
+            }
+          ],
+          "createdAt": "2026-12-18T14:02:40.361Z",
+          "updatedAt": "2026-12-18T14:02:40.361Z"
+        }
+        """
+        let decoded = try JSONDecoder().decode(CockpitSession.self, from: Data(real201JSON.utf8))
+        XCTAssertEqual(decoded.workItemId, "31eff8e5-22a9-4945-b116-2a138f6f77c7")
+        XCTAssertEqual(decoded.stageId, "abd97a51-1daa-413d-82e6-8983530463ea")
+        XCTAssertEqual(decoded.agentId, "local-codex")
+        XCTAssertEqual(decoded.attempts, 0)
+        XCTAssertEqual(decoded.status, .running)
+        XCTAssertEqual(decoded.model, "gpt-5.4")
+        XCTAssertEqual(decoded.effort, "medium")
+        XCTAssertEqual(decoded.title, "帮我检查一下新建会话报错")
+    }
 }

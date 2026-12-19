@@ -572,10 +572,105 @@ public struct SubtasksOverviewSheet: View {
                                 }
 
                                 if let blocked = collab.blockedReason, !blocked.isEmpty {
-                                    alertBlock(
-                                        tag: CollaborationV3Formatter.blockedReasonTitle(blocked, language: appState.language),
-                                        message: collab.blockedDetail ?? appState.t("协作链已暂停自动推进，请检查下方子任务。", "Collaboration chain paused; review subtasks below.")
-                                    )
+                                    let normalizedBlocked = blocked.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+                                        alertBlock(
+                                            tag: CollaborationV3Formatter.blockedReasonTitle(blocked, language: appState.language),
+                                            message: collab.blockedDetail ?? appState.t("协作链已暂停自动推进，请检查下方子任务。", "Collaboration chain paused; review subtasks below.")
+                                        )
+                                        if !isReadOnly,
+                                           normalizedBlocked != "stop_unconfirmed",
+                                           let dismissKind = CollaborationDismissKind(rawValue: normalizedBlocked) {
+                                            let targetIds = collab.effectiveBlockedDelegationIds(for: normalizedBlocked)
+                                            let resumeParent = CollaborationDismissRequest.shouldResumeParent(
+                                                kind: dismissKind,
+                                                parentStatus: session.status
+                                            )
+                                            let dismissLabel: String = {
+                                                switch dismissKind {
+                                                case .consecutiveFailures, .rateLimited:
+                                                    return appState.t("放弃并继续", "Skip & Continue")
+                                                case .limitReached:
+                                                    return appState.t("不再委派", "Stop Delegating")
+                                                case .loopDetected:
+                                                    return appState.t("停止复检", "Stop Review")
+                                                case .heldTasks:
+                                                    return appState.t("放弃失败项", "Skip Failed")
+                                                }
+                                            }()
+                                            HStack(spacing: ArmilSpacing.xs) {
+                                                if dismissKind == .limitReached {
+                                                    Button {
+                                                        ArmilHaptics.tap()
+                                                        Task { await appState.extendCollaborationLimit(session: session) }
+                                                    } label: {
+                                                        Text(appState.t("追加 6 次并继续", "Add 6 & Continue"))
+                                                            .font(ArmilTypography.bodyMedium)
+                                                            .foregroundStyle(ArmilColors.textPrimary)
+                                                            .padding(.horizontal, ArmilSpacing.sm)
+                                                            .frame(minHeight: 36)
+                                                            .background(
+                                                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                    .fill(ArmilColors.canvas)
+                                                            )
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                                            )
+                                                    }
+                                                    .buttonStyle(.armilPress)
+                                                } else if dismissKind == .loopDetected {
+                                                    Button {
+                                                        ArmilHaptics.tap()
+                                                        Task { await appState.setCollaborationPaused(session: session, paused: false) }
+                                                    } label: {
+                                                        Text(appState.t("解除循环熔断", "Release Breaker"))
+                                                            .font(ArmilTypography.bodyMedium)
+                                                            .foregroundStyle(ArmilColors.textPrimary)
+                                                            .padding(.horizontal, ArmilSpacing.sm)
+                                                            .frame(minHeight: 36)
+                                                            .background(
+                                                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                    .fill(ArmilColors.canvas)
+                                                            )
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                                            )
+                                                    }
+                                                    .buttonStyle(.armilPress)
+                                                }
+                                                Button {
+                                                    ArmilHaptics.tap()
+                                                    Task {
+                                                        _ = await appState.dismissCollaboration(
+                                                            session: session,
+                                                            kind: dismissKind,
+                                                            delegationIds: targetIds,
+                                                            resumeParent: resumeParent
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Text(dismissLabel)
+                                                        .font(ArmilTypography.bodyMedium)
+                                                        .foregroundStyle(ArmilColors.textPrimary)
+                                                        .padding(.horizontal, ArmilSpacing.sm)
+                                                        .frame(minHeight: 36)
+                                                        .background(
+                                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                .fill(ArmilColors.canvas)
+                                                        )
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                                                                .strokeBorder(ArmilColors.border, lineWidth: 1)
+                                                        )
+                                                }
+                                                .buttonStyle(.armilPress)
+                                                .disabled(appState.isSessionBusy(session.workItemId))
+                                                Spacer(minLength: 0)
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if let summary = collab.activeChainSummary {
@@ -1146,6 +1241,449 @@ public enum ApprovalDetailRequestKey: Identifiable, Equatable, Sendable {
     }
 }
 
+// MARK: - 3b. Composer Single-Slot Collaboration Attention View (`P0 > P1 > P2`)
+
+/// Crisp 1.5pt hairline close glyph (`×`) aligned with Armil's Reicon geometry.
+private struct ArmilHairlineCloseGlyph: View {
+    let size: CGFloat
+
+    init(size: CGFloat = 14) {
+        self.size = size
+    }
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let inset: CGFloat = 2.5
+            var path = Path()
+            path.move(to: CGPoint(x: inset, y: inset))
+            path.addLine(to: CGPoint(x: canvasSize.width - inset, y: canvasSize.height - inset))
+            path.move(to: CGPoint(x: canvasSize.width - inset, y: inset))
+            path.addLine(to: CGPoint(x: inset, y: canvasSize.height - inset))
+            ctx.stroke(
+                path,
+                with: .foreground,
+                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Borderless transparent icon button with a soft neutral press surface (`ArmilColors.surfaceHover`)
+/// and thumb-friendly ≥36×36pt hit area.
+private struct ArmilGhostCloseButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(minWidth: 36, minHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                    .fill(configuration.isPressed ? ArmilColors.surfaceHover : Color.clear)
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+/// Unified single-slot presenter above `ComposerBar`.
+/// Enforces `P0 > P1 > P2` mutual exclusion and collapses cleanly to true zero height when `.none`.
+public struct ComposerAttentionSlotView: View {
+    @Environment(AppState.self) private var appState
+
+    public let session: CockpitSession
+    public let slot: ComposerAttentionSlot
+    public let onInspectDelegation: (String) -> Void
+    public let onOpenSubtasksOverview: () -> Void
+
+    public init(
+        session: CockpitSession,
+        slot: ComposerAttentionSlot,
+        onInspectDelegation: @escaping (String) -> Void,
+        onOpenSubtasksOverview: @escaping () -> Void
+    ) {
+        self.session = session
+        self.slot = slot
+        self.onInspectDelegation = onInspectDelegation
+        self.onOpenSubtasksOverview = onOpenSubtasksOverview
+    }
+
+    public var body: some View {
+        switch slot {
+        case .none:
+            EmptyView()
+        case .p0Actions(let items):
+            ChatInlineActionDock(
+                session: session,
+                items: items,
+                onInspectDelegation: onInspectDelegation,
+                onOpenSubtasksOverview: onOpenSubtasksOverview
+            )
+        case .p0StopUnconfirmed(let model), .p1Notice(let model):
+            CollaborationStatusBannerView(
+                session: session,
+                model: model,
+                onInspectDelegation: onInspectDelegation,
+                onOpenSubtasksOverview: onOpenSubtasksOverview
+            )
+        case .p2DeliveryGap(let model):
+            CollaborationDeliveryGapBarView(
+                session: session,
+                model: model,
+                onOpenSubtasksOverview: onOpenSubtasksOverview
+            )
+        }
+    }
+}
+
+/// Quiet, flat single-layer neutral bar for P1 abnormal collaboration terminations and P0 `stop_unconfirmed`.
+/// - Light `#F5F5F7` / Dark `#1C1C1E` surface + `1pt` neutral border (`#E5E5E7` / `#2C2C2E`), radius `12pt`.
+/// - Only `stop_unconfirmed` / `loop_detected` use a subtle low-saturation hint border; never bright blue fills or red slabs.
+/// - Compact two-row layout on narrow iPhone (`< 600pt`), expanding cleanly to a single row on iPad / wide screens (`>= 600pt`).
+public struct CollaborationStatusBannerView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let session: CockpitSession
+    public let model: CollaborationStatusBannerModel
+    public let onInspectDelegation: (String) -> Void
+    public let onOpenSubtasksOverview: () -> Void
+
+    @State private var measuredWidth: CGFloat = 0
+
+    public init(
+        session: CockpitSession,
+        model: CollaborationStatusBannerModel,
+        onInspectDelegation: @escaping (String) -> Void,
+        onOpenSubtasksOverview: @escaping () -> Void
+    ) {
+        self.session = session
+        self.model = model
+        self.onInspectDelegation = onInspectDelegation
+        self.onOpenSubtasksOverview = onOpenSubtasksOverview
+    }
+
+    private var isWideLayout: Bool {
+        measuredWidth >= 600
+    }
+
+    private var isBusy: Bool {
+        appState.isSessionBusy(session.workItemId)
+            || model.targetDelegationIds.contains(where: { appState.busyDelegationIds.contains($0) })
+    }
+
+    private var isDisabled: Bool {
+        appState.isMutatingDisabled || session.status == .accepted || isBusy
+    }
+
+    private var borderColor: Color {
+        model.usesSoftAlertBorder ? ArmilColors.stop.opacity(0.28) : ArmilColors.border
+    }
+
+    public var body: some View {
+        Group {
+            if isWideLayout {
+                wideSingleRowContent
+            } else {
+                compactTwoRowContent
+            }
+        }
+        .padding(ArmilSpacing.sm)
+        .background(
+            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                .fill(ArmilColors.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { measuredWidth = proxy.size.width }
+                    .onChange(of: proxy.size.width) { _, newWidth in
+                        if abs(newWidth - measuredWidth) > 1 {
+                            measuredWidth = newWidth
+                        }
+                    }
+            }
+        )
+        .padding(.horizontal, ArmilSpacing.sm)
+        .padding(.bottom, ArmilSpacing.xs)
+    }
+
+    private var compactTwoRowContent: some View {
+        VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
+            // Row 1: Minimal icon + summary (1-2 lines, tail ellipsis) + right-aligned monospaced quota pill
+            HStack(alignment: .top, spacing: ArmilSpacing.xs) {
+                Image(systemName: model.iconName)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(ArmilColors.textSecondary)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+
+                Text(model.summary)
+                    .font(ArmilTypography.body)
+                    .foregroundStyle(ArmilColors.textPrimary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let quota = model.quotaText, !quota.isEmpty {
+                    quotaPill(quota)
+                }
+            }
+
+            // Row 2: At most 2 compact neutral action pills (8pt spacing, no wrap) + Spacer + right-aligned ×
+            HStack(spacing: ArmilSpacing.xs) {
+                ForEach(Array(model.actions.prefix(2))) { action in
+                    neutralActionButton(action)
+                }
+
+                Spacer(minLength: ArmilSpacing.xs)
+
+                if model.canCollapseLocally {
+                    collapseCloseButton
+                }
+            }
+        }
+    }
+
+    private var wideSingleRowContent: some View {
+        HStack(spacing: ArmilSpacing.sm) {
+            HStack(spacing: ArmilSpacing.xs) {
+                Image(systemName: model.iconName)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(ArmilColors.textSecondary)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+
+                Text(model.summary)
+                    .font(ArmilTypography.body)
+                    .foregroundStyle(ArmilColors.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let quota = model.quotaText, !quota.isEmpty {
+                    quotaPill(quota)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: ArmilSpacing.xs) {
+                ForEach(Array(model.actions.prefix(2))) { action in
+                    neutralActionButton(action)
+                }
+
+                if model.canCollapseLocally {
+                    collapseCloseButton
+                }
+            }
+        }
+    }
+
+    private func quotaPill(_ text: String) -> some View {
+        Text(text)
+            .font(ArmilTypography.code)
+            .monospacedDigit()
+            .foregroundStyle(ArmilColors.textSecondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                    .fill(ArmilColors.canvas)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                    .strokeBorder(ArmilColors.border, lineWidth: 1)
+            )
+    }
+
+    private func neutralActionButton(_ action: CollaborationBannerAction) -> some View {
+        let isNavigationOnly: Bool = {
+            if case .inspectDelegation = action.kind { return true }
+            return false
+        }()
+        return Button {
+            ArmilHaptics.tap()
+            performAction(action)
+        } label: {
+            Text(action.title)
+                .font(ArmilTypography.bodyMedium)
+                .foregroundStyle(ArmilColors.textPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                        .fill(ArmilColors.canvas)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ArmilRadius.sm, style: .continuous)
+                        .strokeBorder(ArmilColors.border, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.armilPress)
+        .disabled(!isNavigationOnly && isDisabled)
+        .opacity((!isNavigationOnly && isDisabled) ? 0.5 : 1.0)
+    }
+
+    private var collapseCloseButton: some View {
+        Button {
+            ArmilHaptics.selection()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                appState.dismissCollaborationNoticeLocally(
+                    workItemId: session.workItemId,
+                    fingerprint: model.fingerprint
+                )
+            }
+        } label: {
+            ArmilHairlineCloseGlyph(size: 16)
+                .foregroundStyle(ArmilColors.textSecondary)
+        }
+        .buttonStyle(ArmilGhostCloseButtonStyle())
+        .padding(.trailing, -8)
+        .accessibilityLabel(appState.t("暂先收起至顶部协作入口", "Collapse to top collaboration bar"))
+    }
+
+    private func performAction(_ action: CollaborationBannerAction) {
+        switch action.kind {
+        case .inspectDelegation(let delegationId):
+            if let delegationId, !delegationId.isEmpty {
+                onInspectDelegation(delegationId)
+            } else {
+                onOpenSubtasksOverview()
+            }
+
+        case .retryStop(let delegationId):
+            if let delegationId, !delegationId.isEmpty {
+                Task {
+                    await appState.cancelDelegation(session: session, delegationId: delegationId)
+                }
+            } else {
+                onOpenSubtasksOverview()
+            }
+
+        case .dismiss(let kind, let delegationIds, let resumeParent):
+            Task {
+                _ = await appState.dismissCollaboration(
+                    session: session,
+                    kind: kind,
+                    delegationIds: delegationIds,
+                    resumeParent: resumeParent,
+                    onFallbackOpenOverview: onOpenSubtasksOverview
+                )
+            }
+
+        case .extendLimit:
+            Task {
+                await appState.extendCollaborationLimit(session: session)
+            }
+
+        case .releaseLoopBreaker, .resumeAutoFlow:
+            Task {
+                await appState.setCollaborationPaused(session: session, paused: false)
+            }
+        }
+    }
+}
+
+/// P2 ultra-light static `deliveryGap` strip: borderless, transparent, single-line.
+/// Shown ONLY when no P0/P1 exists AND main session is idle (`status != .running`).
+public struct CollaborationDeliveryGapBarView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let session: CockpitSession
+    public let model: CollaborationDeliveryGapBannerModel
+    public let onOpenSubtasksOverview: () -> Void
+
+    public init(
+        session: CockpitSession,
+        model: CollaborationDeliveryGapBannerModel,
+        onOpenSubtasksOverview: @escaping () -> Void
+    ) {
+        self.session = session
+        self.model = model
+        self.onOpenSubtasksOverview = onOpenSubtasksOverview
+    }
+
+    private var isDisabled: Bool {
+        appState.isMutatingDisabled || session.status == .accepted || appState.isSessionBusy(session.workItemId)
+    }
+
+    public var body: some View {
+        HStack(spacing: ArmilSpacing.xs) {
+            Text(model.summary)
+                .font(ArmilTypography.body)
+                .foregroundStyle(ArmilColors.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                ArmilHaptics.tap()
+                onOpenSubtasksOverview()
+            } label: {
+                Text(appState.t("查看协作", "View"))
+                    .font(ArmilTypography.bodyMedium)
+                    .foregroundStyle(ArmilColors.accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !model.unwaivedFailedDelegationIds.isEmpty {
+                Button {
+                    ArmilHaptics.tap()
+                    Task {
+                        _ = await appState.dismissCollaboration(
+                            session: session,
+                            kind: model.dismissKind,
+                            delegationIds: model.unwaivedFailedDelegationIds,
+                            resumeParent: false,
+                            onFallbackOpenOverview: onOpenSubtasksOverview
+                        )
+                    }
+                } label: {
+                    Text(appState.t("放弃失败项", "Skip Failed"))
+                        .font(ArmilTypography.bodyMedium)
+                        .foregroundStyle(ArmilColors.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+                .opacity(isDisabled ? 0.5 : 1.0)
+            }
+
+            Button {
+                ArmilHaptics.selection()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    appState.dismissCollaborationNoticeLocally(
+                        workItemId: session.workItemId,
+                        fingerprint: model.fingerprint
+                    )
+                }
+            } label: {
+                ArmilHairlineCloseGlyph(size: 16)
+                    .foregroundStyle(ArmilColors.textSecondary)
+            }
+            .buttonStyle(ArmilGhostCloseButtonStyle())
+            .padding(.trailing, -8)
+            .accessibilityLabel(appState.t("暂先收起至顶部协作入口", "Collapse to top collaboration bar"))
+        }
+        .padding(.horizontal, ArmilSpacing.sm)
+        .padding(.bottom, ArmilSpacing.xs)
+    }
+}
+
 public struct ChatInlineActionDock: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1199,7 +1737,7 @@ public struct ChatInlineActionDock: View {
                     expandedDockCard(item: currentItem, identity: currentIdentity, index: currentIdx, isReadOnly: isReadOnly)
                 }
             }
-            .padding(.horizontal, ArmilSpacing.md)
+            .padding(.horizontal, ArmilSpacing.sm)
             .padding(.bottom, ArmilSpacing.xs)
             .onChange(of: currentIdentity) { _, _ in
                 // Strictly clear inline deny draft whenever the active request changes (flipping pages or live resolution)

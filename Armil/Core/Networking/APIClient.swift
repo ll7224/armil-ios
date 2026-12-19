@@ -24,9 +24,13 @@ public struct DownloadedAttachment: Equatable, Sendable {
 
 public protocol ArmilAPIClientProtocol: Sendable {
     func checkHealth(endpoint: ValidatedEndpoint) async throws -> HealthCheckResult
+    func checkHealth(endpoint: ValidatedEndpoint, timeoutSeconds: TimeInterval) async throws -> HealthCheckResult
     func pairDevice(endpoint: ValidatedEndpoint, request: PairDeviceRequest) async throws -> PairDeviceResponse
     func whoAmI(endpoint: ValidatedEndpoint, token: String) async throws -> WhoAmIResponse
+    func fetchHostIdentity(endpoint: ValidatedEndpoint, token: String) async throws -> HostIdentityResponse
+    func fetchHostSummary(endpoint: ValidatedEndpoint, token: String, timeoutSeconds: TimeInterval) async throws -> HostSummaryResponse
     func unpairCurrentDevice(endpoint: ValidatedEndpoint, token: String) async throws
+    func unpairCurrentDevice(endpoint: ValidatedEndpoint, token: String, timeoutSeconds: TimeInterval) async throws
 
     func fetchCockpit(endpoint: ValidatedEndpoint, token: String, limit: Int) async throws -> CockpitSnapshot
     func fetchEngines(endpoint: ValidatedEndpoint, token: String) async throws -> CockpitEnginesResponse
@@ -111,6 +115,7 @@ public protocol ArmilAPIClientProtocol: Sendable {
     ) async throws -> CollaborationPatchResponse
     func setCollaborationPaused(endpoint: ValidatedEndpoint, token: String, stageId: String, paused: Bool) async throws -> CollaborationPatchResponse?
     func extendCollaborationLimit(endpoint: ValidatedEndpoint, token: String, stageId: String) async throws -> CollaborationPatchResponse?
+    func dismissCollaboration(endpoint: ValidatedEndpoint, token: String, stageId: String, request: CollaborationDismissRequest) async throws -> CollaborationPatchResponse
     func dispatchDelegation(endpoint: ValidatedEndpoint, token: String, stageId: String, strategy: CollaborationStrategy?) async throws
     func cancelDelegation(endpoint: ValidatedEndpoint, token: String, delegationId: String) async throws
     func controlDelegation(endpoint: ValidatedEndpoint, token: String, delegationId: String, command: TaskCommand) async throws -> DelegationActionResponse
@@ -133,8 +138,47 @@ public protocol ArmilAPIClientProtocol: Sendable {
 public extension ArmilAPIClientProtocol {
     func resetConnections(cancelInFlight: Bool) {}
 
+    func dismissCollaboration(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        stageId: String,
+        request: CollaborationDismissRequest
+    ) async throws -> CollaborationPatchResponse {
+        CollaborationPatchResponse(collaboration: SessionCollaborationState(enabled: true))
+    }
+
     func resetConnections() {
         resetConnections(cancelInFlight: false)
+    }
+
+    func checkHealth(endpoint: ValidatedEndpoint, timeoutSeconds: TimeInterval) async throws -> HealthCheckResult {
+        try await checkHealth(endpoint: endpoint)
+    }
+
+    func fetchHostIdentity(endpoint: ValidatedEndpoint, token: String) async throws -> HostIdentityResponse {
+        let identity = try await whoAmI(endpoint: endpoint, token: token)
+        return HostIdentityResponse(
+            hostId: identity.hostId ?? "",
+            hostName: identity.hostName,
+            customName: nil,
+            osHostname: nil
+        )
+    }
+
+    func fetchHostSummary(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws -> HostSummaryResponse {
+        throw ArmilAPIError.forbidden(message: "Host summary unsupported", code: "DESKTOP_ONLY")
+    }
+
+    func unpairCurrentDevice(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        timeoutSeconds: TimeInterval
+    ) async throws {
+        try await unpairCurrentDevice(endpoint: endpoint, token: token)
     }
 
     func fetchEngines(endpoint: ValidatedEndpoint, token: String) async throws -> CockpitEnginesResponse {
@@ -250,10 +294,26 @@ public extension ArmilAPIClientProtocol {
     }
 }
 
+/// Task delegate that strictly disables automatic HTTP 3xx redirections
+/// (required for `POST /api/v1/auth/pair` and trust-anchor enforcement).
+private final class NoRedirectTaskDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Sendable {
     private let customSession: URLSession?
     private let sessionLock = NSLock()
     private var managedSession: URLSession
+    private let pairingSession: URLSession?
+    private let noRedirectDelegate = NoRedirectTaskDelegate()
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -261,11 +321,29 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         self.customSession = session
         if let session {
             self.managedSession = session
+            self.pairingSession = nil
         } else {
             self.managedSession = URLSession(configuration: Self.makeDefaultConfiguration())
+            self.pairingSession = URLSession(configuration: Self.makePairingConfiguration())
         }
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
+    }
+
+    public static func makePairingConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return config
     }
 
     public static func makeDefaultConfiguration() -> URLSessionConfiguration {
@@ -304,27 +382,64 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
     // MARK: - Pairing & Handshake
 
     public func checkHealth(endpoint: ValidatedEndpoint) async throws -> HealthCheckResult {
+        try await checkHealth(endpoint: endpoint, timeoutSeconds: 12)
+    }
+
+    public func checkHealth(endpoint: ValidatedEndpoint, timeoutSeconds: TimeInterval) async throws -> HealthCheckResult {
         let start = Date()
         let response: HealthResponse = try await request(
             endpoint: endpoint,
             path: "/api/v1/health",
             method: "GET",
             token: nil,
-            timeoutOverride: 12
+            timeoutOverride: timeoutSeconds,
+            retryOnTransientFailure: timeoutSeconds > 3.0
         )
         let latencyMs = max(1, Int(Date().timeIntervalSince(start) * 1000.0))
         try HealthValidationPolicy.validate(response)
         return HealthCheckResult(response: response, latencyMs: latencyMs)
     }
 
+    /// Independent unauthenticated pairing request (`POST /api/v1/auth/pair`).
+    /// Never attaches `Authorization` and strictly disables automatic 3xx redirects.
     public func pairDevice(endpoint: ValidatedEndpoint, request body: PairDeviceRequest) async throws -> PairDeviceResponse {
-        try await request(
-            endpoint: endpoint,
-            path: "/api/v1/auth/pair",
-            method: "POST",
-            token: nil,
-            body: body
-        )
+        let path = "/api/v1/auth/pair"
+        let url = try buildURL(endpoint: endpoint, path: path, queryItems: [])
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        urlRequest.timeoutInterval = 20
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+        urlRequest.httpBody = try encoder.encode(body)
+
+        let sessionToUse = customSession ?? pairingSession ?? currentSession()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await sessionToUse.data(for: urlRequest, delegate: noRedirectDelegate)
+        } catch {
+            throw ArmilAPIError.networkUnavailable(NetworkErrorFormatter.format(error: error, path: path))
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw ArmilAPIError.networkUnavailable("[\(path)] Invalid HTTP response.")
+        }
+
+        if (300...399).contains(http.statusCode) {
+            throw ArmilAPIError.httpError(
+                statusCode: http.statusCode,
+                message: "Pairing endpoint attempted an HTTP redirect (HTTP \(http.statusCode)), which is not allowed.",
+                code: "REDIRECT_NOT_ALLOWED"
+            )
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw Self.mapHTTPError(statusCode: http.statusCode, data: data)
+        }
+
+        return try decode(PairDeviceResponse.self, from: data, path: path)
     }
 
     public func whoAmI(endpoint: ValidatedEndpoint, token: String) async throws -> WhoAmIResponse {
@@ -337,12 +452,48 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         )
     }
 
+    public func fetchHostIdentity(endpoint: ValidatedEndpoint, token: String) async throws -> HostIdentityResponse {
+        try await request(
+            endpoint: endpoint,
+            path: "/api/v1/host/identity",
+            method: "GET",
+            token: token,
+            timeoutOverride: 10
+        )
+    }
+
+    /// Lightweight multi-host summary probe (`GET /api/v1/host/summary`, default 2s timeout).
+    /// Callers MUST ONLY invoke this when `capabilities.multiHost == true`.
+    public func fetchHostSummary(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws -> HostSummaryResponse {
+        try await request(
+            endpoint: endpoint,
+            path: "/api/v1/host/summary",
+            method: "GET",
+            token: token,
+            timeoutOverride: timeoutSeconds,
+            retryOnTransientFailure: false
+        )
+    }
+
     public func unpairCurrentDevice(endpoint: ValidatedEndpoint, token: String) async throws {
+        try await unpairCurrentDevice(endpoint: endpoint, token: token, timeoutSeconds: 10)
+    }
+
+    public func unpairCurrentDevice(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        timeoutSeconds: TimeInterval
+    ) async throws {
         try await requestVoid(
             endpoint: endpoint,
             path: "/api/v1/auth/devices/me",
             method: "DELETE",
-            token: token
+            token: token,
+            timeoutOverride: timeoutSeconds
         )
     }
 
@@ -595,13 +746,13 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await currentSession().data(for: urlRequest)
+            (data, response) = try await currentSession().data(for: urlRequest, delegate: noRedirectDelegate)
         } catch {
             if NetworkErrorFormatter.isTransientRetryableTransportError(error) {
                 resetConnections(cancelInFlight: false)
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 do {
-                    (data, response) = try await currentSession().data(for: urlRequest)
+                    (data, response) = try await currentSession().data(for: urlRequest, delegate: noRedirectDelegate)
                 } catch let retryError {
                     throw ArmilAPIError.networkUnavailable(NetworkErrorFormatter.format(error: retryError, path: path))
                 }
@@ -612,6 +763,14 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
 
         guard let http = response as? HTTPURLResponse else {
             throw ArmilAPIError.networkUnavailable("Invalid HTTP response.")
+        }
+
+        if (300...399).contains(http.statusCode) {
+            throw ArmilAPIError.httpError(
+                statusCode: http.statusCode,
+                message: "Unexpected HTTP redirect (\(http.statusCode)) refused.",
+                code: "REDIRECT_NOT_ALLOWED"
+            )
         }
 
         guard (200...299).contains(http.statusCode) else {
@@ -1042,6 +1201,26 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         return try? decoder.decode(CollaborationPatchResponse.self, from: data)
     }
 
+    public func dismissCollaboration(
+        endpoint: ValidatedEndpoint,
+        token: String,
+        stageId: String,
+        request body: CollaborationDismissRequest
+    ) async throws -> CollaborationPatchResponse {
+        let data = try await requestRaw(
+            endpoint: endpoint,
+            path: "/api/v1/stages/\(encodePathSegment(stageId))/collaboration/dismiss",
+            method: "POST",
+            token: token,
+            body: body
+        )
+        return try decode(
+            CollaborationPatchResponse.self,
+            from: data,
+            path: "/api/v1/stages/\(stageId)/collaboration/dismiss"
+        )
+    }
+
     public func dispatchDelegation(
         endpoint: ValidatedEndpoint,
         token: String,
@@ -1195,7 +1374,8 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         queryItems: [URLQueryItem] = [],
         method: String,
         token: String?,
-        timeoutOverride: TimeInterval? = nil
+        timeoutOverride: TimeInterval? = nil,
+        retryOnTransientFailure: Bool? = nil
     ) async throws -> T {
         let url = try buildURL(endpoint: endpoint, path: path, queryItems: queryItems)
         var urlRequest = URLRequest(url: url)
@@ -1208,7 +1388,8 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         if let token {
             urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let data = try await execute(urlRequest, path: path, retryOnTransientFailure: method == "GET")
+        let shouldRetry = retryOnTransientFailure ?? (method == "GET")
+        let data = try await execute(urlRequest, path: path, retryOnTransientFailure: shouldRetry)
         return try decode(T.self, from: data, path: path)
     }
 
@@ -1278,12 +1459,16 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         path: String,
         queryItems: [URLQueryItem] = [],
         method: String,
-        token: String?
+        token: String?,
+        timeoutOverride: TimeInterval? = nil
     ) async throws {
         let url = try buildURL(endpoint: endpoint, path: path, queryItems: queryItems)
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = method
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        if let timeoutOverride {
+            urlRequest.timeoutInterval = timeoutOverride
+        }
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token {
             urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1313,10 +1498,12 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
     }
 
     private func buildURL(endpoint: ValidatedEndpoint, path: String, queryItems: [URLQueryItem]) throws -> URL {
-        guard var components = URLComponents(string: endpoint.origin) else {
+        guard var components = URLComponents(string: endpoint.baseOrigin) else {
             throw ArmilAPIError.invalidEndpoint(.malformedURL)
         }
-        components.path = path
+        // Both `endpoint.pathPrefix` and `path` (which already percent-encodes dynamic segments)
+        // are canonical percent-encoded path strings; assigning `percentEncodedPath` avoids double-encoding `%20` -> `%2520`.
+        components.percentEncodedPath = endpoint.pathPrefix + path
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }
@@ -1330,14 +1517,14 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await currentSession().data(for: request)
+            (data, response) = try await currentSession().data(for: request, delegate: noRedirectDelegate)
         } catch {
             if retryOnTransientFailure, NetworkErrorFormatter.isTransientRetryableTransportError(error) {
                 // Tear down potentially stale Wi-Fi/VPN sockets and retry once on a fresh URLSession.
                 resetConnections(cancelInFlight: false)
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 do {
-                    (data, response) = try await currentSession().data(for: request)
+                    (data, response) = try await currentSession().data(for: request, delegate: noRedirectDelegate)
                 } catch let retryError {
                     throw ArmilAPIError.networkUnavailable(NetworkErrorFormatter.format(error: retryError, path: path))
                 }
@@ -1348,6 +1535,14 @@ public final class URLSessionAPIClient: ArmilAPIClientProtocol, @unchecked Senda
 
         guard let http = response as? HTTPURLResponse else {
             throw ArmilAPIError.networkUnavailable("[\(path)] Invalid HTTP response.")
+        }
+
+        if (300...399).contains(http.statusCode) {
+            throw ArmilAPIError.httpError(
+                statusCode: http.statusCode,
+                message: "Unexpected HTTP redirect (\(http.statusCode)) refused.",
+                code: "REDIRECT_NOT_ALLOWED"
+            )
         }
 
         if (200...299).contains(http.statusCode) {

@@ -96,7 +96,10 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         actionableQueue: [CockpitSession],
         activeChatWorkItemId: String?,
         redacted: Bool,
-        language: ArmilLanguage
+        language: ArmilLanguage,
+        hostId: String? = nil,
+        hostDisplayName: String? = nil,
+        includeHostName: Bool = false
     ) {
         let currentKeys: [(key: String, session: CockpitSession, eventKind: String, subtitle: String?)] = actionableQueue.compactMap { session in
             guard let cardKind = SessionPolicy.focusCardKind(for: session) else { return nil }
@@ -157,7 +160,10 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
                 eventKind: entry.eventKind,
                 customDetail: entry.subtitle,
                 redacted: redacted,
-                language: language
+                language: language,
+                hostId: hostId,
+                hostDisplayName: hostDisplayName,
+                includeHostName: includeHostName
             )
         }
     }
@@ -165,7 +171,10 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
     public func postLocalTestNotification(
         sampleWorkItemId: String?,
         redacted: Bool,
-        language: ArmilLanguage
+        language: ArmilLanguage,
+        hostId: String? = nil,
+        hostDisplayName: String? = nil,
+        includeHostName: Bool = false
     ) async -> Bool {
         if !authorizationState.isAllowed {
             let granted = await requestAuthorization()
@@ -173,16 +182,28 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         }
         let targetId = sampleWorkItemId ?? "test-session"
         let callsign = String(targetId.prefix(4)).uppercased()
+        let hostPrefix: String = {
+            guard includeHostName, let name = hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+                return ""
+            }
+            return "[\(name)] "
+        }()
         let content = UNMutableNotificationContent()
         content.title = redacted
-            ? "Armil · \(callsign)"
-            : language.t("Armil · 本地测试提醒", "Armil · Local Test Alert")
+            ? "\(hostPrefix)Armil · \(callsign)"
+            : "\(hostPrefix)\(language.t("Armil · 本地测试提醒", "Armil · Local Test Alert"))"
         content.body = redacted
             ? language.t("待审批 · 点击打开对应会话", "Approval needed · Tap to open session")
             : language.t("本地通知与深链跳转已就绪，点击返回驾驶舱。", "Local alerts & deep-link routing are active. Tap to jump back.")
         content.sound = .default
+        let hostQuery = hostId.flatMap { id -> String? in
+            let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleaned
+            return "&host=\(encoded)"
+        } ?? ""
         content.userInfo = [
-            "deepLink": "armil://session/\(targetId)?event=approval"
+            "deepLink": "armil://session/\(targetId)?event=approval\(hostQuery)"
         ]
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1.0, repeats: false)
@@ -211,7 +232,10 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
         eventKind: String,
         customDetail: String? = nil,
         redacted: Bool,
-        language: ArmilLanguage
+        language: ArmilLanguage,
+        hostId: String? = nil,
+        hostDisplayName: String? = nil,
+        includeHostName: Bool = false
     ) {
         let content = UNMutableNotificationContent()
         let eventTitle: String
@@ -234,18 +258,31 @@ public final class ArmilNotificationManager: NSObject, UNUserNotificationCenterD
             eventTitle = language.t("有新动态待处理", "Attention needed")
         }
 
+        let hostPrefix: String = {
+            guard includeHostName, let name = hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+                return ""
+            }
+            return "[\(name)] "
+        }()
+
         if redacted {
-            content.title = "Armil · \(session.callsign)"
+            content.title = "\(hostPrefix)Armil · \(session.callsign)"
             content.body = eventTitle
         } else {
-            content.title = "\(session.callsign) · \(eventTitle)"
+            content.title = "\(hostPrefix)\(session.callsign) · \(eventTitle)"
             let fallbackDetail = session.title.isEmpty ? session.projectName : session.title
             content.body = (customDetail?.isEmpty == false) ? (customDetail ?? fallbackDetail) : fallbackDetail
         }
 
         content.sound = .default
+        let hostQuery = hostId.flatMap { id -> String? in
+            let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleaned
+            return "&host=\(encoded)"
+        } ?? ""
         content.userInfo = [
-            "deepLink": "armil://session/\(session.workItemId)?event=\(eventKind)"
+            "deepLink": "armil://session/\(session.workItemId)?event=\(eventKind)\(hostQuery)"
         ]
 
         let request = UNNotificationRequest(

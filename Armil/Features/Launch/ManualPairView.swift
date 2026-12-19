@@ -9,15 +9,41 @@ import SwiftUI
 public struct ManualPairView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var hostEndpoint: String = ""
+    public let rePairTargetHost: SavedHost?
+    public let isModalSheet: Bool
+
+    @State private var hostEndpoint: String
     @State private var oneTimeCode: String = ""
     @State private var isSubmitting: Bool = false
     @State private var errorBanner: String?
 
-    public init() {}
+    public init(rePairTargetHost: SavedHost? = nil, isModalSheet: Bool = false) {
+        self.rePairTargetHost = rePairTargetHost
+        self.isModalSheet = isModalSheet
+        _hostEndpoint = State(initialValue: rePairTargetHost?.endpoint ?? "")
+    }
 
     public var body: some View {
+        Group {
+            if isModalSheet {
+                NavigationStack {
+                    formContent
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(appState.t("关闭", "Close")) { dismiss() }
+                                    .font(ArmilTypography.bodyMedium)
+                            }
+                        }
+                }
+            } else {
+                formContent
+            }
+        }
+    }
+
+    private var formContent: some View {
         ZStack {
             ArmilColors.canvas.ignoresSafeArea()
 
@@ -113,7 +139,11 @@ public struct ManualPairView: View {
                 .padding(.bottom, ArmilSpacing.bottomSafeClearance)
             }
         }
-        .navigationTitle(appState.t("手动配对", "Pair Manually"))
+        .navigationTitle(
+            rePairTargetHost != nil
+                ? appState.t("重新配对", "Re-pair Mac")
+                : appState.t("手动配对", "Pair Manually")
+        )
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
             wipeTransientCode()
@@ -141,7 +171,14 @@ public struct ManualPairView: View {
                 wipeTransientCode()
             }
             do {
-                try await appState.completePairing(rawEndpoint: rawEndpoint, code: code)
+                _ = try await appState.completePairing(
+                    rawEndpoint: rawEndpoint,
+                    code: code,
+                    rePairTargetHostId: rePairTargetHost?.id
+                )
+                if isModalSheet {
+                    dismiss()
+                }
             } catch let error as ArmilAPIError {
                 errorBanner = Self.formatPairingError(error, endpoint: rawEndpoint)
             } catch {
@@ -151,37 +188,7 @@ public struct ManualPairView: View {
     }
 
     public static func formatPairingError(_ error: ArmilAPIError, endpoint: String? = nil) -> String {
-        switch error {
-        case .invalidEndpoint(let validationError):
-            return validationError.localizedDescription
-        case .serviceUnavailable(let message, _):
-            return armilText("主机返回 503 服务不可用：\(message)", "Host returned 503 Service Unavailable: \(message)")
-        case .networkUnavailable(let detail):
-            let trimmedEndpoint = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if let validated = try? EndpointValidator.validate(trimmedEndpoint), validated.isLoopback {
-                #if !targetEnvironment(simulator)
-                return armilText(
-                    "真机无法连接本机回环地址（\(validated.origin)），请填写 Mac 的 Tailscale HTTPS 域名（https://<mac>.ts.net）。",
-                    "Cannot connect to loopback address (\(validated.origin)) from a physical iPhone. Use your Mac's Tailscale HTTPS origin (https://<mac>.ts.net)."
-                )
-                #endif
-            }
-            if !trimmedEndpoint.isEmpty {
-                return armilText("连接 \(trimmedEndpoint) 网络异常：\(detail)", "Network error reaching \(trimmedEndpoint): \(detail)")
-            }
-            return armilText("网络异常：\(detail)", "Network error: \(detail)")
-        case .conflict(_, let code):
-            if code == "PAIRING_CODE_EXPIRED" || code == "PAIRING_CODE_USED" {
-                return armilText("配对码已过期或已使用（409），请在 Mac 端重新生成。", "Pairing code expired or already used (409). Generate a new code on your Mac.")
-            }
-            return armilText("配对码已过期或已使用（409）。", "Pairing code expired or already used (409).")
-        case .unauthorized, .deviceTokenRevoked:
-            return armilText("配对码无效（401），请核对 Mac 端显示的配对码。", "Invalid pairing code (401). Double-check the code shown on your Mac.")
-        case .rateLimited:
-            return armilText("配对尝试过于频繁（429），请稍后再试。", "Too many pairing attempts (429). Wait a moment before trying again.")
-        default:
-            return error.localizedDescription
-        }
+        PairingErrorFormatter.format(error, endpoint: endpoint)
     }
 }
 #endif

@@ -151,7 +151,7 @@ final class StateMachineAndPolicyTests: XCTestCase {
         let machine = ColdLaunchHandshakeMachine(api: api, keychain: keychain)
 
         let outcome = await machine.run()
-        guard case .authenticated(_, let whoAmI, _, let latency, _) = outcome else {
+        guard case .authenticated(_, let whoAmI, _, let latency, _, _) = outcome else {
             return XCTFail("Expected .authenticated, got \(outcome)")
         }
         XCTAssertEqual(whoAmI.hostName, "mac-studio")
@@ -839,7 +839,7 @@ final class StateMachineAndPolicyTests: XCTestCase {
 
         let machine = ColdLaunchHandshakeMachine(api: api, keychain: keychain)
         let fallbackOutcome = await machine.run(cachedSnapshot: cached)
-        guard case .authenticated(_, let whoAmI, let snap, _, _) = fallbackOutcome else {
+        guard case .authenticated(_, let whoAmI, let snap, _, _, _) = fallbackOutcome else {
             return XCTFail("Expected cached-fallback .authenticated when health & whoami pass, got \(fallbackOutcome)")
         }
         XCTAssertEqual(api.lastCockpitLimit, 1)

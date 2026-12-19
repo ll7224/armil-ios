@@ -96,6 +96,29 @@ public enum ArmilAPIError: Error, Equatable, LocalizedError, Sendable {
         }
     }
 
+    /// Strictly `true` ONLY when Core returns HTTP `401` with a confirmed token-invalidation
+    /// machine code (`DEVICE_TOKEN_REVOKED` or `INVALID_TOKEN`).
+    /// Reverse-proxy `401` responses without these Core machine codes MUST NEVER clear saved host tokens.
+    public var isConfirmedTokenInvalidation: Bool {
+        switch self {
+        case .deviceTokenRevoked:
+            return true
+        case .unauthorized(_, let code):
+            return code == "DEVICE_TOKEN_REVOKED" || code == "INVALID_TOKEN"
+        default:
+            return false
+        }
+    }
+
+    /// `true` when Core rejects pairing with HTTP `409` + `PAIRING_SCOPE_MISMATCH`
+    /// (e.g., scanning a remote desktop pairing QR/code on mobile).
+    public var isPairingScopeMismatch: Bool {
+        if case .conflict(_, let code) = self {
+            return code == "PAIRING_SCOPE_MISMATCH"
+        }
+        return false
+    }
+
     public var isConflict: Bool {
         if case .conflict = self { return true }
         return false
@@ -155,10 +178,14 @@ public struct HealthCapabilities: Codable, Equatable, Sendable {
     public let coreRestart: Bool?
     public let dynamicEngines: Bool?
     public let mcpCollaboration: Bool?
+    public let multiHost: Bool?
+    public let remoteDesktopPairing: Bool?
 
     public var supportsDynamicEngines: Bool { dynamicEngines == true }
     public var supportsMCPCollaboration: Bool { mcpCollaboration == true }
     public var supportsCollaborationV3: Bool { collaborationV3 == true }
+    public var supportsMultiHost: Bool { multiHost == true }
+    public var supportsRemoteDesktopPairing: Bool { remoteDesktopPairing == true }
 
     public init(
         mobilePairing: Bool = true,
@@ -168,7 +195,9 @@ public struct HealthCapabilities: Codable, Equatable, Sendable {
         collaborationV3: Bool? = nil,
         coreRestart: Bool? = nil,
         dynamicEngines: Bool? = nil,
-        mcpCollaboration: Bool? = nil
+        mcpCollaboration: Bool? = nil,
+        multiHost: Bool? = nil,
+        remoteDesktopPairing: Bool? = nil
     ) {
         self.mobilePairing = mobilePairing
         self.keepAwake = keepAwake
@@ -178,10 +207,12 @@ public struct HealthCapabilities: Codable, Equatable, Sendable {
         self.coreRestart = coreRestart
         self.dynamicEngines = dynamicEngines
         self.mcpCollaboration = mcpCollaboration
+        self.multiHost = multiHost
+        self.remoteDesktopPairing = remoteDesktopPairing
     }
 
     enum CodingKeys: String, CodingKey {
-        case mobilePairing, keepAwake, pushRelay, collaborationV2, collaborationV3, coreRestart, dynamicEngines, mcpCollaboration
+        case mobilePairing, keepAwake, pushRelay, collaborationV2, collaborationV3, coreRestart, dynamicEngines, mcpCollaboration, multiHost, remoteDesktopPairing
     }
 
     public init(from decoder: Decoder) throws {
@@ -194,17 +225,26 @@ public struct HealthCapabilities: Codable, Equatable, Sendable {
         coreRestart = try? c.decodeIfPresent(Bool.self, forKey: .coreRestart)
         dynamicEngines = try? c.decodeIfPresent(Bool.self, forKey: .dynamicEngines)
         mcpCollaboration = try? c.decodeIfPresent(Bool.self, forKey: .mcpCollaboration)
+        multiHost = try? c.decodeIfPresent(Bool.self, forKey: .multiHost)
+        remoteDesktopPairing = try? c.decodeIfPresent(Bool.self, forKey: .remoteDesktopPairing)
     }
 }
 
 public struct HealthResponse: Codable, Equatable, Sendable {
     public let ok: Bool
     public let protocolVersion: Int
+    public let hostId: String?
     public let capabilities: HealthCapabilities?
 
-    public init(ok: Bool, protocolVersion: Int, capabilities: HealthCapabilities? = nil) {
+    public init(
+        ok: Bool,
+        protocolVersion: Int,
+        hostId: String? = nil,
+        capabilities: HealthCapabilities? = nil
+    ) {
         self.ok = ok
         self.protocolVersion = protocolVersion
+        self.hostId = hostId
         self.capabilities = capabilities
     }
 }
@@ -240,25 +280,68 @@ public struct PairDeviceRequest: Codable, Equatable, Sendable {
 public struct PairDeviceResponse: Codable, Equatable, Sendable {
     public let deviceId: String
     public let deviceName: String
+    public let platform: String?
     public let actor: String
     public let token: String
+    public let createdAt: String?
+    public let hostId: String?
+    public let hostName: String?
+    public let scope: String?
     public let protocolVersion: Int
 
-    public init(deviceId: String, deviceName: String, actor: String, token: String, protocolVersion: Int) {
+    public init(
+        deviceId: String,
+        deviceName: String,
+        actor: String,
+        token: String,
+        protocolVersion: Int = 1,
+        platform: String? = nil,
+        createdAt: String? = nil,
+        hostId: String? = nil,
+        hostName: String? = nil,
+        scope: String? = nil
+    ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.platform = platform
         self.actor = actor
         self.token = token
+        self.createdAt = createdAt
+        self.hostId = hostId
+        self.hostName = hostName
+        self.scope = scope
         self.protocolVersion = protocolVersion
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, platform, actor, token, createdAt, hostId, hostName, scope, protocolVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decode(String.self, forKey: .deviceName)
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        actor = try c.decodeIfPresent(String.self, forKey: .actor) ?? "mobile:\(deviceId)"
+        token = try c.decode(String.self, forKey: .token)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
+        hostName = try c.decodeIfPresent(String.self, forKey: .hostName)
+        scope = try c.decodeIfPresent(String.self, forKey: .scope)
+        protocolVersion = (try? c.decodeIfPresent(Int.self, forKey: .protocolVersion)) ?? 1
     }
 }
 
 public struct WhoAmIResponse: Codable, Equatable, Sendable {
     public let kind: String
+    public let scope: String?
     public let actor: String
     public let deviceId: String
     public let deviceName: String
+    public let platform: String?
+    public let hostId: String?
     public let hostName: String
+    public let remoteProjectAddAllowed: Bool?
     public let protocolVersion: Int
 
     public init(
@@ -267,28 +350,114 @@ public struct WhoAmIResponse: Codable, Equatable, Sendable {
         deviceId: String,
         deviceName: String,
         hostName: String,
-        protocolVersion: Int = 1
+        protocolVersion: Int = 1,
+        scope: String? = nil,
+        platform: String? = nil,
+        hostId: String? = nil,
+        remoteProjectAddAllowed: Bool? = nil
     ) {
         self.kind = kind
+        self.scope = scope
         self.actor = actor
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.platform = platform
+        self.hostId = hostId
         self.hostName = hostName
+        self.remoteProjectAddAllowed = remoteProjectAddAllowed
         self.protocolVersion = protocolVersion
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, actor, deviceId, deviceName, hostName, protocolVersion
+        case kind, scope, actor, deviceId, deviceName, platform, hostId, hostName, remoteProjectAddAllowed, protocolVersion
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "device"
+        scope = try c.decodeIfPresent(String.self, forKey: .scope)
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
         actor = try c.decodeIfPresent(String.self, forKey: .actor) ?? (deviceId.isEmpty ? "mobile:device" : "mobile:\(deviceId)")
         deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? "iPhone"
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
         hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? "Mac"
+        remoteProjectAddAllowed = try c.decodeIfPresent(Bool.self, forKey: .remoteProjectAddAllowed)
         protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
+    }
+}
+
+public struct HostIdentityResponse: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let hostName: String
+    public let customName: String?
+    public let osHostname: String?
+
+    public init(
+        hostId: String,
+        hostName: String,
+        customName: String? = nil,
+        osHostname: String? = nil
+    ) {
+        self.hostId = hostId
+        self.hostName = hostName
+        self.customName = customName
+        self.osHostname = osHostname
+    }
+}
+
+public struct HostSummaryResponse: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let hostName: String
+    public let protocolVersion: Int
+    public let cockpitAvailable: Bool
+    public let attentionCount: Int
+    public let runningCount: Int
+    public let activeSessionCount: Int
+    public let keepAwakeActive: Bool
+    public let acPower: Bool
+    public let asOfSeq: Int?
+
+    public init(
+        hostId: String,
+        hostName: String,
+        protocolVersion: Int = 1,
+        cockpitAvailable: Bool = true,
+        attentionCount: Int = 0,
+        runningCount: Int = 0,
+        activeSessionCount: Int = 0,
+        keepAwakeActive: Bool = false,
+        acPower: Bool = true,
+        asOfSeq: Int? = nil
+    ) {
+        self.hostId = hostId
+        self.hostName = hostName
+        self.protocolVersion = protocolVersion
+        self.cockpitAvailable = cockpitAvailable
+        self.attentionCount = attentionCount
+        self.runningCount = runningCount
+        self.activeSessionCount = activeSessionCount
+        self.keepAwakeActive = keepAwakeActive
+        self.acPower = acPower
+        self.asOfSeq = asOfSeq
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hostId, hostName, protocolVersion, cockpitAvailable, attentionCount, runningCount, activeSessionCount, keepAwakeActive, acPower, asOfSeq
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostId = try c.decode(String.self, forKey: .hostId)
+        hostName = (try? c.decodeIfPresent(String.self, forKey: .hostName)) ?? "Mac"
+        protocolVersion = (try? c.decodeIfPresent(Int.self, forKey: .protocolVersion)) ?? 1
+        cockpitAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .cockpitAvailable)) ?? true
+        attentionCount = (try? c.decodeIfPresent(Int.self, forKey: .attentionCount)) ?? 0
+        runningCount = (try? c.decodeIfPresent(Int.self, forKey: .runningCount)) ?? 0
+        activeSessionCount = (try? c.decodeIfPresent(Int.self, forKey: .activeSessionCount)) ?? 0
+        keepAwakeActive = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwakeActive)) ?? false
+        acPower = (try? c.decodeIfPresent(Bool.self, forKey: .acPower)) ?? true
+        asOfSeq = try? c.decodeIfPresent(Int.self, forKey: .asOfSeq)
     }
 }
 
@@ -4437,6 +4606,54 @@ public struct SessionCollaborationPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// Dismiss categories accepted by `POST /api/v1/stages/{stageId}/collaboration/dismiss`.
+public enum CollaborationDismissKind: String, Codable, Equatable, Sendable {
+    case consecutiveFailures = "consecutive_failures"
+    case rateLimited = "rate_limited"
+    case limitReached = "limit_reached"
+    case loopDetected = "loop_detected"
+    case heldTasks = "held_tasks"
+}
+
+/// Strict request body for `POST /api/v1/stages/{stageId}/collaboration/dismiss`.
+/// Core enforces a strict schema — only defined non-nil fields are serialized.
+public struct CollaborationDismissRequest: Encodable, Equatable, Sendable {
+    public let kind: CollaborationDismissKind?
+    public let delegationIds: [String]?
+    public let reason: String?
+    public let resumeParent: Bool?
+
+    public init(
+        kind: CollaborationDismissKind? = nil,
+        delegationIds: [String]? = nil,
+        reason: String? = nil,
+        resumeParent: Bool? = nil
+    ) {
+        self.kind = kind
+        let cleanedIds = delegationIds?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        self.delegationIds = (cleanedIds?.isEmpty == false) ? cleanedIds : nil
+        let cleanedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = (cleanedReason?.isEmpty == false) ? cleanedReason : nil
+        self.resumeParent = resumeParent
+    }
+
+    /// Core contract: `resumeParent` is `true` ONLY when `kind` is `.consecutiveFailures` or `.rateLimited`
+    /// AND the parent session is idle (`status != .running`). When the parent is running, returns `false`.
+    public static func shouldResumeParent(
+        kind: CollaborationDismissKind,
+        parentStatus: SessionStatus
+    ) -> Bool {
+        switch kind {
+        case .consecutiveFailures, .rateLimited:
+            return parentStatus != .running
+        case .limitReached, .loopDetected, .heldTasks:
+            return false
+        }
+    }
+}
+
 /// Represents Mac Core `item.session.collaboration` (`SessionCollaborationState`).
 public struct SessionCollaborationState: Codable, Equatable, Sendable {
     public let deliveryGap: String?
@@ -4451,6 +4668,9 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
     public let limitReached: Bool
     public let blockedReason: String?
     public let blockedDetail: String?
+    /// Concrete delegation IDs that caused the current `blockedReason` (optional for backward compatibility with older Cores).
+    public let blockedDelegationIds: [String]?
+    public let consecutiveFailures: Int?
     public let chainDelegationsUsed: Int?
     public let delegations: [CollaborationDelegation]
     public let pendingApprovals: [DelegationPendingApproval]
@@ -4460,6 +4680,92 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
 
     public var hasDeliveryGap: Bool {
         !(deliveryGap?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// Compact `(used, limit)` quota pair for display pills (`0/6`, `6/6`) and `limit_reached` fingerprints.
+    public var quotaPair: (used: Int, limit: Int)? {
+        let limit = activeChainSummary?.limit ?? activeChainLimit ?? policy.maxDelegationsPerChain
+        guard let limit, limit > 0 else { return nil }
+        let used = activeChainSummary?.used ?? chainDelegationsUsed ?? 0
+        return (used: max(0, used), limit: limit)
+    }
+
+    /// Resolves the delegation IDs responsible for a blocked reason:
+    /// prefers Core-supplied `blockedDelegationIds` when `reason` matches `self.blockedReason` (or is omitted),
+    /// and gracefully falls back to deriving from `delegations` on older Cores.
+    public func effectiveBlockedDelegationIds(for reason: String? = nil) -> [String] {
+        let normalizedCurrent = blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedRequested = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedRequested == nil || normalizedRequested == normalizedCurrent {
+            let cleanedExplicit = (blockedDelegationIds ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleanedExplicit.isEmpty {
+                return cleanedExplicit
+            }
+        }
+
+        let targetReason = normalizedRequested ?? normalizedCurrent ?? ""
+        let activeCandidates = delegations.filter { $0.task?.waived != true && $0.deliveredToParent != true }
+
+        switch targetReason {
+        case "stop_unconfirmed":
+            return activeCandidates
+                .filter { $0.status.lowercased() == "stop_unconfirmed" }
+                .map(\.id)
+        case "rate_limited":
+            let direct = activeCandidates.filter { item in
+                let lower = item.status.lowercased()
+                return lower == "rate_limited"
+                    || item.faultKind == .quota
+                    || item.task?.lastFault == .quota
+            }
+            if !direct.isEmpty { return direct.map(\.id) }
+            return activeCandidates
+                .filter { !($0.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                .map(\.id)
+        case "consecutive_failures":
+            let failed = activeCandidates.filter { item in
+                let lower = item.status.lowercased()
+                return lower == "failed" || lower == "error"
+            }
+            if !failed.isEmpty { return failed.map(\.id) }
+            return activeCandidates
+                .filter { !($0.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                .map(\.id)
+        case "held_tasks":
+            return activeCandidates
+                .filter { item in
+                    item.task?.stopping != true
+                        && !(item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                }
+                .map(\.id)
+        case "loop_detected", "limit_reached":
+            let inChain = activeChainId.map { cid in activeCandidates.filter { $0.chainId == cid } } ?? activeCandidates
+            let scoped = inChain.isEmpty ? activeCandidates : inChain
+            return scoped.filter { item in
+                let lower = item.status.lowercased()
+                return item.isActive
+                    || lower == "failed"
+                    || lower == "error"
+                    || !(item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            }.map(\.id)
+        default:
+            return []
+        }
+    }
+
+    /// Unwaived, undelivered failed/held delegations eligible for one-tap waiver on static `deliveryGap`.
+    public var unwaivedFailedDelegationIds: [String] {
+        delegations.compactMap { item in
+            guard item.task?.waived != true, item.deliveredToParent != true else { return nil }
+            let lower = item.status.lowercased()
+            let hasHold = !(item.task?.hold?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if lower == "failed" || lower == "error" || lower == "rate_limited" || hasHold {
+                return item.id
+            }
+            return nil
+        }
     }
 
     public init(
@@ -4475,6 +4781,8 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         limitReached: Bool = false,
         blockedReason: String? = nil,
         blockedDetail: String? = nil,
+        blockedDelegationIds: [String]? = nil,
+        consecutiveFailures: Int? = nil,
         chainDelegationsUsed: Int? = nil,
         delegations: [CollaborationDelegation] = [],
         pendingApprovals: [DelegationPendingApproval] = [],
@@ -4492,6 +4800,11 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         self.limitReached = limitReached
         self.blockedReason = blockedReason
         self.blockedDetail = blockedDetail
+        let cleanedBlockedIds = blockedDelegationIds?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        self.blockedDelegationIds = (cleanedBlockedIds?.isEmpty == false) ? cleanedBlockedIds : nil
+        self.consecutiveFailures = consecutiveFailures
         self.chainDelegationsUsed = chainDelegationsUsed
         self.delegations = delegations
         self.pendingApprovals = pendingApprovals
@@ -4580,6 +4893,8 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
             limitReached: limitReached,
             blockedReason: blockedReason,
             blockedDetail: blockedDetail,
+            blockedDelegationIds: blockedDelegationIds,
+            consecutiveFailures: consecutiveFailures,
             chainDelegationsUsed: chainDelegationsUsed,
             delegations: sanitizedDelegations,
             pendingApprovals: filteredApprovals,
@@ -4612,7 +4927,7 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         case deliveryGap, policy, enabled, strategy, envReady, pendingRestartNotice
         case activeChainId, activeChainSummary, waitingForDelegations
         case paused, reflowPaused, autoReflowPaused, autoResumePaused
-        case limitReached, chainLimitReached, blockedReason, blockedDetail
+        case limitReached, chainLimitReached, blockedReason, blockedDetail, blockedDelegationIds, consecutiveFailures
         case delegationsUsed, chainDelegationsUsed, activeChainUsed, activeChainLimit, chainCount
         case delegations, pendingApprovals
     }
@@ -4643,6 +4958,15 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         let decodedBlockedReason = try? c.decodeIfPresent(String.self, forKey: .blockedReason)
         blockedReason = decodedBlockedReason
         blockedDetail = try? c.decodeIfPresent(String.self, forKey: .blockedDetail)
+        if let rawBlockedIds = try? c.decodeIfPresent([String].self, forKey: .blockedDelegationIds) {
+            let cleaned = rawBlockedIds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            blockedDelegationIds = cleaned.isEmpty ? nil : cleaned
+        } else {
+            blockedDelegationIds = nil
+        }
+        consecutiveFailures = try? c.decodeIfPresent(Int.self, forKey: .consecutiveFailures)
         let effectiveMax = decodedPolicy.maxDelegationsPerChain ?? decodedChainLimit
         if let explicitLimit {
             limitReached = explicitLimit
@@ -4734,6 +5058,8 @@ public struct SessionCollaborationState: Codable, Equatable, Sendable {
         try c.encode(limitReached, forKey: .limitReached)
         try c.encodeIfPresent(blockedReason, forKey: .blockedReason)
         try c.encodeIfPresent(blockedDetail, forKey: .blockedDetail)
+        try c.encodeIfPresent(blockedDelegationIds, forKey: .blockedDelegationIds)
+        try c.encodeIfPresent(consecutiveFailures, forKey: .consecutiveFailures)
         try c.encodeIfPresent(chainDelegationsUsed, forKey: .chainDelegationsUsed)
         try c.encode(delegations, forKey: .delegations)
         try c.encode(pendingApprovals, forKey: .pendingApprovals)
@@ -5198,6 +5524,7 @@ public struct TurnEventItem: Codable, Equatable, Identifiable, Sendable {
     public let toolName: String?
     public let detail: String?
     public let timestamp: String?
+    public let actor: String?
     public let attachments: [TurnAttachmentRef]
 
     public init(
@@ -5207,6 +5534,7 @@ public struct TurnEventItem: Codable, Equatable, Identifiable, Sendable {
         toolName: String? = nil,
         detail: String? = nil,
         timestamp: String? = nil,
+        actor: String? = nil,
         attachments: [TurnAttachmentRef] = []
     ) {
         self.id = id
@@ -5215,11 +5543,12 @@ public struct TurnEventItem: Codable, Equatable, Identifiable, Sendable {
         self.toolName = toolName
         self.detail = detail
         self.timestamp = timestamp
+        self.actor = actor
         self.attachments = attachments
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, type, role, text, content, message, body, toolName, tool, name, detail, command, timestamp, createdAt, at, attachments, files
+        case id, kind, type, role, text, content, message, body, toolName, tool, name, detail, command, timestamp, createdAt, at, actor, sourceActor, attachments, files
     }
 
     public init(from decoder: Decoder) throws {
@@ -5232,6 +5561,7 @@ public struct TurnEventItem: Codable, Equatable, Identifiable, Sendable {
         toolName = decodedTool
         detail = c.decodeFirst(String.self, forKeys: [.detail, .command])
         timestamp = c.decodeFirst(String.self, forKeys: [.timestamp, .at, .createdAt])
+        actor = c.decodeFirst(String.self, forKeys: [.actor, .sourceActor])
         attachments = c.decodeFirst([TurnAttachmentRef].self, forKeys: [.attachments, .files]) ?? []
     }
 
@@ -5243,6 +5573,7 @@ public struct TurnEventItem: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(toolName, forKey: .toolName)
         try c.encodeIfPresent(detail, forKey: .detail)
         try c.encodeIfPresent(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(actor, forKey: .actor)
         if !attachments.isEmpty {
             try c.encode(attachments, forKey: .attachments)
         }
@@ -5280,6 +5611,7 @@ enum RoundTimelineDecoder {
         let text: String?
         let at: String?
         let seq: Int?
+        let actor: String?
         let attachments: [TurnAttachmentRef]?
     }
 
@@ -5494,6 +5826,7 @@ enum RoundTimelineDecoder {
                             kind: "user",
                             text: inp.text ?? "",
                             timestamp: inp.at,
+                            actor: inp.actor,
                             attachments: inputAttachments
                         )
                     )
@@ -5866,6 +6199,8 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
     public let serverCanAccept: Bool?
     public let isHibernated: Bool
     public let fault: SessionFault?
+    /// Optional per-session `actorLabels` returned by `GET /api/v1/cockpit/sessions/:id` (`mobile:<id>` / `desktop:<id>` -> display name).
+    public let actorLabels: [String: String]?
 
     public var id: String { workItemId }
 
@@ -5886,7 +6221,8 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
         attempts: Int? = nil,
         serverCanAcceptPatch: (Bool, Bool?) = (false, nil),
         turns: [SessionTurn]? = nil,
-        hasMoreHistory: Bool? = nil
+        hasMoreHistory: Bool? = nil,
+        actorLabels: [String: String]? = nil
     ) -> CockpitSession {
         let nextCollaboration = collaborationPatch.0 ? collaborationPatch.1 : self.collaboration
         let nextCollaborationEnabled = collaborationPatch.0
@@ -5938,7 +6274,8 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             isArchivedExplicit: isArchivedExplicit,
             serverCanAccept: nextServerCanAccept,
             isHibernated: isHibernated,
-            fault: nextFault
+            fault: nextFault,
+            actorLabels: actorLabels ?? self.actorLabels
         )
     }
 
@@ -6056,7 +6393,8 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
         isArchivedExplicit: Bool = false,
         serverCanAccept: Bool? = nil,
         isHibernated: Bool = false,
-        fault: SessionFault? = nil
+        fault: SessionFault? = nil,
+        actorLabels: [String: String]? = nil
     ) {
         self.workItemId = workItemId
         self.stageId = stageId
@@ -6093,10 +6431,11 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
         self.serverCanAccept = serverCanAccept
         self.isHibernated = isHibernated
         self.fault = fault
+        self.actorLabels = actorLabels
     }
 
     enum CodingKeys: String, CodingKey {
-        case item, workItem, stage, session
+        case item, workItem, stage, session, actorLabels, stages, requestedAgents
         case workItemId, id, stageId, currentStageId, callsign, shortId, title, name, summary, body
         case projectId, projectName, status, state, attempts, attempt
         case agentId, engineId, agent, model, modelId, modelSource, effort, reasoningEffort, effortSupported
@@ -6329,9 +6668,14 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
 
-        // Single-session wrapper `{ item: { workItem, stage, session } }`
+        // Single-session wrapper `{ item: { workItem, stage, session }, actorLabels?: { ... } }`
         if c.contains(.item), let wrapped = try? c.decode(CockpitSession.self, forKey: .item) {
-            self = wrapped
+            let outerActorLabels = try? c.decodeIfPresent([String: String].self, forKey: .actorLabels)
+            if let outerActorLabels, !outerActorLabels.isEmpty {
+                self = wrapped.updating(actorLabels: outerActorLabels)
+            } else {
+                self = wrapped
+            }
             return
         }
 
@@ -6424,20 +6768,37 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             serverCanAccept = se?.canAccept
             isHibernated = se?.isHibernated ?? false
             fault = se?.fault
+            actorLabels = try? c.decodeIfPresent([String: String].self, forKey: .actorLabels)
             return
         }
 
-        // Flat session payload (unit test fixtures & cached snapshots)
+        // Flat session payload (unit test fixtures, cached snapshots, and `POST /api/v1/work-items` 201 `WorkItemDetail`)
+        let flatStages = try? c.decodeIfPresent([CoreStageDTO].self, forKey: .stages)
+        let primaryStage = flatStages?.first
+        let flatRequestedAgents = try? c.decodeIfPresent([String: String].self, forKey: .requestedAgents)
+
         let resolvedWorkItemId = c.decodeFirst(String.self, forKeys: [.workItemId, .id]) ?? UUID().uuidString
         workItemId = resolvedWorkItemId
-        stageId = c.decodeFirst(String.self, forKeys: [.stageId, .currentStageId]) ?? resolvedWorkItemId
+        stageId = c.decodeFirst(String.self, forKeys: [.stageId, .currentStageId]) ?? primaryStage?.id ?? resolvedWorkItemId
         callsign = c.decodeFirst(String.self, forKeys: [.callsign, .shortId]) ?? String(resolvedWorkItemId.prefix(4)).uppercased()
         title = c.decodeFirst(String.self, forKeys: [.title, .name, .summary, .body]) ?? "Untitled Session"
         projectId = c.decodeFirst(String.self, forKeys: [.projectId]) ?? ""
         projectName = c.decodeFirst(String.self, forKeys: [.projectName]) ?? projectId
-        status = c.decodeFirst(SessionStatus.self, forKeys: [.status, .state]) ?? .idle
-        attempts = c.decodeFirst(Int.self, forKeys: [.attempts, .attempt]) ?? 1
-        agentId = c.decodeFirst(String.self, forKeys: [.agentId, .engineId, .agent]) ?? "local-claude"
+        if let rawStatus = c.decodeFirst(String.self, forKeys: [.status, .state]) {
+            if flatStages != nil && rawStatus.lowercased() == "pending" {
+                status = .running
+            } else {
+                status = SessionStatus.fromCoreState(rawStatus)
+            }
+        } else {
+            status = .idle
+        }
+        attempts = c.decodeFirst(Int.self, forKeys: [.attempts, .attempt]) ?? primaryStage?.attempts ?? 1
+        agentId = c.decodeFirst(String.self, forKeys: [.agentId, .engineId, .agent])
+            ?? primaryStage?.agentId
+            ?? flatRequestedAgents?["develop"]
+            ?? flatRequestedAgents?.values.first
+            ?? "local-claude"
         model = c.decodeFirst(String.self, forKeys: [.model, .modelId]) ?? ""
         modelSource = try? c.decodeIfPresent(ModelProtocolSource.self, forKey: .modelSource)
         effort = c.decodeFirst(String.self, forKeys: [.effort, .reasoningEffort])
@@ -6473,6 +6834,7 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
             isHibernated = false
         }
         fault = try? c.decodeIfPresent(SessionFault.self, forKey: .fault)
+        actorLabels = try? c.decodeIfPresent([String: String].self, forKey: .actorLabels)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -6516,6 +6878,9 @@ public struct CockpitSession: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(serverCanAccept, forKey: .serverCanAccept)
         try c.encode(isHibernated, forKey: .isHibernated)
         try c.encodeIfPresent(fault, forKey: .fault)
+        if let actorLabels, !actorLabels.isEmpty {
+            try c.encode(actorLabels, forKey: .actorLabels)
+        }
     }
 }
 
@@ -6525,39 +6890,44 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
     public let engines: [CockpitEngineStatus]
     public let sessions: [CockpitSession]
     public let latestEventSeq: Int?
+    public let actorLabels: [String: String]
 
     public init(
         projects: [ProjectSummary] = [],
         agents: [AgentDescriptor] = [],
         engines: [CockpitEngineStatus] = [],
         sessions: [CockpitSession] = [],
-        latestEventSeq: Int? = nil
+        latestEventSeq: Int? = nil,
+        actorLabels: [String: String] = [:]
     ) {
         self.projects = projects
         self.agents = agents
         self.engines = engines
         self.sessions = sessions
         self.latestEventSeq = latestEventSeq
+        self.actorLabels = actorLabels
     }
 
-    /// Returns a copy with updated `sessions` while preserving all snapshot metadata (including `latestEventSeq`).
+    /// Returns a copy with updated `sessions` while preserving all snapshot metadata (including `latestEventSeq` & `actorLabels`).
     public func replacingSessions(_ sessions: [CockpitSession]) -> CockpitSnapshot {
         CockpitSnapshot(
             projects: projects,
             agents: agents,
             engines: engines,
             sessions: sessions,
-            latestEventSeq: latestEventSeq
+            latestEventSeq: latestEventSeq,
+            actorLabels: actorLabels
         )
     }
 
     enum CodingKeys: String, CodingKey {
-        case projects, agents, engines, sessions, items, workItems, latestEventSeq
+        case projects, agents, engines, sessions, items, workItems, latestEventSeq, actorLabels
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         latestEventSeq = try? c.decodeIfPresent(Int.self, forKey: .latestEventSeq)
+        actorLabels = (try? c.decodeIfPresent([String: String].self, forKey: .actorLabels)) ?? [:]
         let decodedProjects = c.decodeFirst([ProjectSummary].self, forKeys: [.projects]) ?? []
         projects = decodedProjects
 
@@ -6609,6 +6979,9 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
         }
         try c.encode(sessions, forKey: .sessions)
         try c.encodeIfPresent(latestEventSeq, forKey: .latestEventSeq)
+        if !actorLabels.isEmpty {
+            try c.encode(actorLabels, forKey: .actorLabels)
+        }
     }
 }
 
@@ -6948,36 +7321,64 @@ public struct SlashCatalogResponse: Codable, Equatable, Sendable {
 public struct CreateWorkItemRequest: Codable, Equatable, Sendable {
     public let template: String
     public let projectId: String
+    public let title: String
+    public let goal: String
     public let workspaceMode: WorkspaceMode
     public let agents: [String: String]
-    public let model: String
+    public let model: String?
     public let effort: String?
     public let serviceTier: String?
     public let permissionMode: PermissionMode
     public let goalMode: GoalModeCreatePayload?
-    public let body: String
+
+    /// Back-compat alias returning the full prompt (`goal`).
+    public var body: String { goal }
 
     public init(
         projectId: String,
         workspaceMode: WorkspaceMode,
         developAgentId: String,
-        model: String,
+        model: String? = nil,
         effort: String? = nil,
         serviceTier: String? = nil,
         permissionMode: PermissionMode = .auto,
         goalMode: GoalModeCreatePayload? = nil,
-        body: String
+        body: String,
+        title: String? = nil
     ) {
+        let trimmedGoal = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let derivedTitle: String
+        if let explicitTitle, !explicitTitle.isEmpty {
+            derivedTitle = String(explicitTitle.prefix(80))
+        } else {
+            let firstNonEmptyLine = trimmedGoal
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? trimmedGoal
+            derivedTitle = String(firstNonEmptyLine.prefix(80))
+        }
+
         self.template = "session"
         self.projectId = projectId
+        self.title = derivedTitle
+        self.goal = trimmedGoal
         self.workspaceMode = workspaceMode
         self.agents = ["develop": developAgentId]
-        self.model = model
-        self.effort = effort
-        self.serviceTier = serviceTier
+        self.model = Self.normalizedOptionalWireOption(model)
+        self.effort = Self.normalizedOptionalWireOption(effort)
+        self.serviceTier = Self.normalizedOptionalWireOption(serviceTier)
         self.permissionMode = permissionMode
         self.goalMode = goalMode
-        self.body = body
+    }
+
+    private static func normalizedOptionalWireOption(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "default" else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -7370,23 +7771,26 @@ public struct PushRelaySettings: Codable, Equatable, Sendable {
     public let redacted: Bool
     public let suppressWhenDesktopActiveSeconds: Int
     public let maskedTarget: String?
+    public let includeHostName: Bool
 
     public init(
         provider: String = "ntfy",
         enabled: Bool = false,
         redacted: Bool = true,
         suppressWhenDesktopActiveSeconds: Int = 60,
-        maskedTarget: String? = nil
+        maskedTarget: String? = nil,
+        includeHostName: Bool = false
     ) {
         self.provider = provider
         self.enabled = enabled
         self.redacted = redacted
         self.suppressWhenDesktopActiveSeconds = suppressWhenDesktopActiveSeconds
         self.maskedTarget = maskedTarget
+        self.includeHostName = includeHostName
     }
 
     enum CodingKeys: String, CodingKey {
-        case provider, kind, enabled, redacted, redact, suppressWhenDesktopActiveSeconds, suppressSeconds, maskedTarget, target
+        case provider, kind, enabled, redacted, redact, suppressWhenDesktopActiveSeconds, suppressSeconds, maskedTarget, target, includeHostName
     }
 
     public init(from decoder: Decoder) throws {
@@ -7396,6 +7800,7 @@ public struct PushRelaySettings: Codable, Equatable, Sendable {
         redacted = c.decodeFirst(Bool.self, forKeys: [.redacted, .redact]) ?? true
         suppressWhenDesktopActiveSeconds = c.decodeFirst(Int.self, forKeys: [.suppressWhenDesktopActiveSeconds, .suppressSeconds]) ?? 60
         maskedTarget = c.decodeFirst(String.self, forKeys: [.maskedTarget, .target])
+        includeHostName = c.decodeFirst(Bool.self, forKeys: [.includeHostName]) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -7405,6 +7810,9 @@ public struct PushRelaySettings: Codable, Equatable, Sendable {
         try c.encode(redacted, forKey: .redacted)
         try c.encode(suppressWhenDesktopActiveSeconds, forKey: .suppressWhenDesktopActiveSeconds)
         try c.encodeIfPresent(maskedTarget, forKey: .maskedTarget)
+        if includeHostName {
+            try c.encode(includeHostName, forKey: .includeHostName)
+        }
     }
 }
 
@@ -7413,17 +7821,33 @@ public struct PushRelayPatchRequest: Codable, Equatable, Sendable {
     public let redacted: Bool?
     public let confirmFullPreview: Bool?
     public let suppressWhenDesktopActiveSeconds: Int?
+    public let includeHostName: Bool?
 
     public init(
         enabled: Bool? = nil,
         redacted: Bool? = nil,
         confirmFullPreview: Bool? = nil,
-        suppressWhenDesktopActiveSeconds: Int? = nil
+        suppressWhenDesktopActiveSeconds: Int? = nil,
+        includeHostName: Bool? = nil
     ) {
         self.enabled = enabled
         self.redacted = redacted
         self.confirmFullPreview = confirmFullPreview
         self.suppressWhenDesktopActiveSeconds = suppressWhenDesktopActiveSeconds
+        self.includeHostName = includeHostName
+    }
+
+    /// Strips `includeHostName` when talking to legacy Cores (`capabilities.multiHost != true`)
+    /// so `.strict()` schema validation on legacy Cores never rejects the request with HTTP 400.
+    public func sanitized(supportsMultiHost: Bool) -> PushRelayPatchRequest {
+        guard !supportsMultiHost, includeHostName != nil else { return self }
+        return PushRelayPatchRequest(
+            enabled: enabled,
+            redacted: redacted,
+            confirmFullPreview: confirmFullPreview,
+            suppressWhenDesktopActiveSeconds: suppressWhenDesktopActiveSeconds,
+            includeHostName: nil
+        )
     }
 }
 
@@ -7433,10 +7857,12 @@ public struct SSEEvent: Equatable, Sendable {
     public let id: String?
     public let event: String
     public let data: String
+    public let hasExplicitId: Bool
 
-    public init(id: String?, event: String, data: String) {
+    public init(id: String?, event: String, data: String, hasExplicitId: Bool = true) {
         self.id = id
         self.event = event
         self.data = data
+        self.hasExplicitId = hasExplicitId
     }
 }

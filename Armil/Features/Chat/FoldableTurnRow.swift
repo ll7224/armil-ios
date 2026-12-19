@@ -15,6 +15,8 @@ public struct FoldableTurnRow: View, Equatable {
     public let turn: SessionTurn
     public let isLatest: Bool
     public let isRunning: Bool
+    public let actorLabels: [String: String]
+    public let hostBucketKey: String
     public let onLoadAttachment: ((String) async -> DownloadedAttachment?)?
     public let onQuoteReply: ((String) -> Void)?
 
@@ -25,18 +27,24 @@ public struct FoldableTurnRow: View, Equatable {
         lhs.turn == rhs.turn
             && lhs.isLatest == rhs.isLatest
             && lhs.isRunning == rhs.isRunning
+            && lhs.actorLabels == rhs.actorLabels
+            && lhs.hostBucketKey == rhs.hostBucketKey
     }
 
     public init(
         turn: SessionTurn,
         isLatest: Bool,
         isRunning: Bool = false,
+        actorLabels: [String: String] = [:],
+        hostBucketKey: String = "default",
         onLoadAttachment: ((String) async -> DownloadedAttachment?)? = nil,
         onQuoteReply: ((String) -> Void)? = nil
     ) {
         self.turn = turn
         self.isLatest = isLatest
         self.isRunning = isRunning
+        self.actorLabels = actorLabels
+        self.hostBucketKey = hostBucketKey
         self.onLoadAttachment = onLoadAttachment
         self.onQuoteReply = onQuoteReply
     }
@@ -103,7 +111,24 @@ public struct FoldableTurnRow: View, Equatable {
     @ViewBuilder
     private func userSegmentView(_ event: TurnEventItem) -> some View {
         let attachments = AttachmentLinkExtractor.resolvedAttachments(for: event)
+        let sourceDeviceLabel: String? = {
+            guard let actor = event.actor?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty else {
+                return nil
+            }
+            if let mapped = actorLabels[actor]?.trimmingCharacters(in: .whitespacesAndNewlines), !mapped.isEmpty {
+                return mapped
+            }
+            return nil
+        }()
         VStack(alignment: .trailing, spacing: 6) {
+            if let sourceDeviceLabel {
+                HStack {
+                    Spacer(minLength: ArmilSpacing.lg)
+                    Text(lang.t("来自 \(sourceDeviceLabel)", "From \(sourceDeviceLabel)"))
+                        .font(ArmilTypography.code)
+                        .foregroundStyle(ArmilColors.textSecondary)
+                }
+            }
             if !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Spacer(minLength: ArmilSpacing.lg)
@@ -142,6 +167,7 @@ public struct FoldableTurnRow: View, Equatable {
                 InlineAttachmentStripView(
                     attachments: attachments,
                     alignTrailing: true,
+                    hostBucketKey: hostBucketKey,
                     onLoadAttachment: onLoadAttachment
                 )
             }
@@ -274,6 +300,7 @@ public struct FoldableTurnRow: View, Equatable {
                 InlineAttachmentStripView(
                     attachments: attachments,
                     alignTrailing: false,
+                    hostBucketKey: hostBucketKey,
                     onLoadAttachment: onLoadAttachment
                 )
             }

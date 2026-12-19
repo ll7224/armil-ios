@@ -36,6 +36,7 @@ public struct InlineAttachmentStripView: View {
     @Environment(\.armilLanguage) private var lang
     public let attachments: [TurnAttachmentRef]
     public let alignTrailing: Bool
+    public let hostBucketKey: String
     public let onLoadAttachment: (String) async -> DownloadedAttachment?
 
     @State private var selectedPreview: AttachmentPreviewSelection?
@@ -43,10 +44,12 @@ public struct InlineAttachmentStripView: View {
     public init(
         attachments: [TurnAttachmentRef],
         alignTrailing: Bool = false,
+        hostBucketKey: String = "default",
         onLoadAttachment: @escaping (String) async -> DownloadedAttachment?
     ) {
         self.attachments = attachments
         self.alignTrailing = alignTrailing
+        self.hostBucketKey = hostBucketKey
         self.onLoadAttachment = onLoadAttachment
     }
 
@@ -62,6 +65,7 @@ public struct InlineAttachmentStripView: View {
                         ForEach(attachments) { ref in
                             AttachmentTileView(
                                 ref: ref,
+                                hostBucketKey: hostBucketKey,
                                 onLoadAttachment: onLoadAttachment
                             ) { downloaded in
                                 selectedPreview = AttachmentPreviewSelection(ref: ref, downloaded: downloaded)
@@ -77,6 +81,7 @@ public struct InlineAttachmentStripView: View {
             .sheet(item: $selectedPreview) { selection in
                 AttachmentLightboxSheet(
                     ref: selection.ref,
+                    hostBucketKey: hostBucketKey,
                     initialDownload: selection.downloaded,
                     onLoadAttachment: onLoadAttachment
                 )
@@ -94,6 +99,7 @@ private struct AttachmentPreviewSelection: Identifiable {
 private struct AttachmentTileView: View {
     @Environment(\.armilLanguage) private var lang
     let ref: TurnAttachmentRef
+    let hostBucketKey: String
     let onLoadAttachment: (String) async -> DownloadedAttachment?
     let onTap: (DownloadedAttachment?) -> Void
 
@@ -103,6 +109,8 @@ private struct AttachmentTileView: View {
     #endif
     @State private var isLoading = false
     @State private var loadFailed = false
+
+    private var tileCacheKey: String { "\(hostBucketKey)|tile-\(ref.id)" }
 
     var body: some View {
         Button {
@@ -116,9 +124,9 @@ private struct AttachmentTileView: View {
             }
         }
         .buttonStyle(.armilPress)
-        .task(id: ref.id) {
+        .task(id: tileCacheKey) {
             #if canImport(UIKit)
-            if let cached = ArmilThumbnailCache.shared.cachedThumbnail(forKey: "tile-\(ref.id)") {
+            if let cached = ArmilThumbnailCache.shared.cachedThumbnail(forKey: tileCacheKey) {
                 thumbnailImage = cached
             }
             #endif
@@ -238,7 +246,7 @@ private struct AttachmentTileView: View {
             #if canImport(UIKit)
             thumbnailImage = await ArmilThumbnailCache.shared.decodeThumbnail(
                 data: result.data,
-                cacheKey: "tile-\(ref.id)",
+                cacheKey: tileCacheKey,
                 maxPixelDimension: 444
             )
             #endif
@@ -254,8 +262,11 @@ private struct AttachmentLightboxSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let ref: TurnAttachmentRef
+    let hostBucketKey: String
     let initialDownload: DownloadedAttachment?
     let onLoadAttachment: (String) async -> DownloadedAttachment?
+
+    private var fullCacheKey: String { "\(hostBucketKey)|full-\(ref.id)" }
 
     @State private var downloaded: DownloadedAttachment?
     #if canImport(UIKit)
@@ -321,7 +332,7 @@ private struct AttachmentLightboxSheet: View {
                     #if canImport(UIKit)
                     decodedImage = await ArmilThumbnailCache.shared.decodeThumbnail(
                         data: initialDownload.data,
-                        cacheKey: "full-\(ref.id)",
+                        cacheKey: fullCacheKey,
                         maxPixelDimension: 2048
                     )
                     #endif
@@ -407,7 +418,7 @@ private struct AttachmentLightboxSheet: View {
             #if canImport(UIKit)
             decodedImage = await ArmilThumbnailCache.shared.decodeThumbnail(
                 data: result.data,
-                cacheKey: "full-\(ref.id)",
+                cacheKey: fullCacheKey,
                 maxPixelDimension: 2048
             )
             #endif
@@ -417,7 +428,11 @@ private struct AttachmentLightboxSheet: View {
     private func prepareShareURL(_ payload: DownloadedAttachment) {
         let safeName = (payload.suggestedFileName ?? ref.name)
             .replacingOccurrences(of: "/", with: "_")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("armil-\(ref.id)-\(safeName)")
+        let safeHost = AppState.safeHostFileComponent(hostBucketKey)
+        let hostPreviewDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("armil-preview-\(safeHost)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: hostPreviewDir, withIntermediateDirectories: true)
+        let url = hostPreviewDir.appendingPathComponent("armil-\(ref.id)-\(safeName)")
         if (try? payload.data.write(to: url, options: .atomic)) != nil {
             shareFileURL = url
         }

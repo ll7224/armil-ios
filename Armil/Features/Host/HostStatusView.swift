@@ -33,7 +33,7 @@ public struct HostStatusView: View {
                         // 1. Host Connection Card
                         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
                             HStack {
-                                Text(appState.whoAmI?.hostName ?? "Mac Core")
+                                Text(appState.activeHostDisplayName)
                                     .font(ArmilTypography.title)
                                     .foregroundStyle(ArmilColors.textPrimary)
                                 Spacer()
@@ -163,6 +163,38 @@ public struct HostStatusView: View {
                             RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
                                 .fill(ArmilColors.surface)
                         )
+
+                        // 1.5 Multi-Host Management Entry (`MH-IOS-02`)
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                appState.showHostSwitcherSheet = true
+                            }
+                        } label: {
+                            HStack(spacing: ArmilSpacing.sm) {
+                                KeystoneMarkView(level: .level2, size: 20)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(appState.t("已绑定 Mac", "Bound Macs"))
+                                        .font(ArmilTypography.bodyLgMedium)
+                                        .foregroundStyle(ArmilColors.textPrimary)
+                                    Text(appState.t(
+                                        "共 \(max(1, appState.savedHosts.count)) 台主机 · 一键切换或添加新 Mac",
+                                        "\(max(1, appState.savedHosts.count)) bound host(s) · Switch or add a Mac"
+                                    ))
+                                    .font(ArmilTypography.body)
+                                    .foregroundStyle(ArmilColors.textSecondary)
+                                }
+                                Spacer()
+                                Reicon("chevron.right", color: ArmilColors.textSecondary)
+                            }
+                            .padding(ArmilSpacing.md)
+                            .frame(minHeight: ArmilSpacing.minTouchTarget)
+                            .background(
+                                RoundedRectangle(cornerRadius: ArmilRadius.md, style: .continuous)
+                                    .fill(ArmilColors.surface)
+                            )
+                        }
+                        .buttonStyle(.plain)
 
                         // 2. Bilingual Language Mode (`简体中文` / `English`)
                         VStack(alignment: .leading, spacing: ArmilSpacing.xs) {
